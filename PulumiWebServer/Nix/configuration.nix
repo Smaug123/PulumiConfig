@@ -13,6 +13,7 @@ in {
   imports =
     [
       ./apps/apps.nix
+      ./container-journal.nix
       ./radicale/radicale-container.nix
       ./syncthing/syncthing-container.nix
       ./gitea/gitea-container.nix
@@ -66,7 +67,7 @@ in {
   services.grafana-container.domain = userConfig.domain;
   services.grafana-container.prometheusUrl = "http://${prometheusCfg.containerAddress}:${toString prometheusCfg.port}";
   services.prometheus-container.enable = true;
-  services.prometheus-container.domain = userConfig.domain;
+  services.prometheus-container.exposeViaNginx = false;
   services.prometheus-container.domain-exporter-domains = [userConfig.domain];
   services.puregym-container.enable = true;
   services.puregym-container.domain = userConfig.domain;
@@ -86,7 +87,7 @@ in {
 
   services.json-secrets.enable = true;
 
-  services.journald.extraConfig = "SystemMaxUse=100M";
+  services.journald.settings.Journal.SystemMaxUse = "100M";
 
   system.stateVersion = "23.05";
 
