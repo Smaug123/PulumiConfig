@@ -9,6 +9,8 @@
   hostAddress = "192.168.100.1";
   # Data directory for Prometheus
   dataDir = "/preserve/prometheus";
+  # Written by the domain-expiry service, read by node exporter
+  domainExpiryDir = "/var/lib/domain-expiry";
 in {
   options.services.prometheus-container = {
     enable = lib.mkEnableOption "Prometheus monitoring (containerised)";
@@ -42,9 +44,9 @@ in {
       description = lib.mdDoc "Host port for node exporter";
       default = 9003;
     };
-    domain-exporter-domains = lib.mkOption {
+    domain-expiry-domains = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      description = lib.mdDoc "Domains to be interpolated into the domain-exporter config.";
+      description = lib.mdDoc "Domains whose registration expiry to look up daily over RDAP.";
       example = ["example.com"];
     };
     extraScrapeConfigs = lib.mkOption {
@@ -80,21 +82,60 @@ in {
 
     # Allow containers to reach exporters on the host via veth interfaces
     networking.firewall.interfaces."ve-+" = {
-      allowedTCPPorts = [cfg.node-exporter-port 9113 9222];
+      allowedTCPPorts = [cfg.node-exporter-port 9113];
     };
 
-    # Domain exporter config file
-    environment.etc."domain-exporter/domains.yaml" = {
-      text = let
-        interp = builtins.concatStringsSep "\", \"" cfg.domain-exporter-domains;
-      in
-        builtins.replaceStrings ["%%DOMAINS%%"] [interp] (builtins.readFile ./domains.yaml);
+    # Domain expiry dates, looked up once a day and served by node exporter's textfile collector.
+    # (Exporters that look up on scrape get rate-limited by registries, Nominet for hours.)
+    users.users.domain-expiry = {
+      isSystemUser = true;
+      group = "domain-expiry";
+    };
+    users.groups.domain-expiry = {};
+
+    systemd.services.domain-expiry = {
+      description = "Look up domain expiry dates over RDAP";
+      wants = ["network-online.target"];
+      after = ["network-online.target"];
+      serviceConfig = {
+        Type = "oneshot";
+        User = "domain-expiry";
+        Group = "domain-expiry";
+        # Not DynamicUser: that would put this under /var/lib/private, which node exporter can't read.
+        StateDirectory = "domain-expiry";
+        StateDirectoryMode = "0755";
+        ExecStart = lib.escapeShellArgs ([
+            "${pkgs.writeShellApplication {
+              name = "domain-expiry";
+              runtimeInputs = [pkgs.curl pkgs.jq pkgs.coreutils];
+              text = builtins.readFile ./domain-expiry.sh;
+            }}/bin/domain-expiry"
+            domainExpiryDir
+          ]
+          ++ cfg.domain-expiry-domains);
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+      };
+    };
+
+    systemd.timers.domain-expiry = {
+      wantedBy = ["timers.target"];
+      timerConfig = {
+        OnCalendar = "daily";
+        RandomizedDelaySec = "1h";
+        Persistent = true;
+        # Also look up shortly after boot or deploy, so a fresh machine doesn't wait a day.
+        OnActiveSec = "1min";
+      };
     };
 
     # Node exporter on host
     services.prometheus.exporters.node = {
       enable = true;
       enabledCollectors = ["systemd"];
+      extraFlags = ["--collector.textfile.directory=${domainExpiryDir}"];
       port = cfg.node-exporter-port;
       # Listen on bridge interface so container can reach it
       listenAddress = hostAddress;
@@ -103,14 +144,6 @@ in {
     # Nginx exporter on host
     services.prometheus.exporters.nginx = {
       enable = true;
-      # Listen on bridge interface so container can reach it
-      listenAddress = hostAddress;
-    };
-
-    # Domain exporter on host
-    services.prometheus.exporters.domain = {
-      enable = true;
-      extraFlags = ["--config=/etc/domain-exporter/domains.yaml"];
       # Listen on bridge interface so container can reach it
       listenAddress = hostAddress;
     };
@@ -170,15 +203,6 @@ in {
                   {
                     # nginx exporter default port
                     targets = ["${hostAddress}:9113"];
-                  }
-                ];
-              }
-              {
-                job_name = "domain";
-                static_configs = [
-                  {
-                    # domain exporter default port
-                    targets = ["${hostAddress}:9222"];
                   }
                 ];
               }

@@ -75,7 +75,7 @@ in {
   services.grafana-container.prometheusUrl = "http://${prometheusCfg.containerAddress}:${toString prometheusCfg.port}";
   services.prometheus-container.enable = true;
   services.prometheus-container.exposeViaNginx = false;
-  services.prometheus-container.domain-exporter-domains = [userConfig.domain];
+  services.prometheus-container.domain-expiry-domains = [userConfig.domain];
   services.puregym-container.enable = true;
   services.puregym-container.domain = userConfig.domain;
   services.puregym-container.subdomain = "puregym";
