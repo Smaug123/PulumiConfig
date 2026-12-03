@@ -13,6 +13,7 @@ in {
   imports =
     [
       ./apps/apps.nix
+      ./container-journal.nix
       ./radicale/radicale-container.nix
       ./syncthing/syncthing-container.nix
       ./gitea/gitea-container.nix
@@ -86,7 +87,7 @@ in {
 
   services.json-secrets.enable = true;
 
-  services.journald.extraConfig = "SystemMaxUse=100M";
+  services.journald.settings.Journal.SystemMaxUse = "100M";
 
   system.stateVersion = "23.05";
 
