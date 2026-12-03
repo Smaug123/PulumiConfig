@@ -76,7 +76,7 @@ in {
   services.prometheus-container.enable = true;
   services.prometheus-container.exposeViaNginx = false;
   services.prometheus-container.domain-expiry-domains = [userConfig.domain];
-  services.puregym-container.enable = true;
+  services.puregym-container.enable = false;
   services.puregym-container.domain = userConfig.domain;
   services.puregym-container.subdomain = "puregym";
   services.apps-config.enable = true;
@@ -85,7 +85,7 @@ in {
   # services.whisper-config.domain = userConfig.domain;
   # services.whisper-config.subdomain = "whisper";
   services.syncthing-container.enable = true;
-  services.robocop-container.enable = true;
+  services.robocop-container.enable = false;
   services.robocop-container.subdomain = "robocop";
   services.robocop-container.domain = userConfig.domain;
   services.onatrain-container.enable = true;
