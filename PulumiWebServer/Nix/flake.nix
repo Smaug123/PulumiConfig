@@ -47,7 +47,7 @@
     nixosConfigurations.default = nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {
-        inherit system nixpkgs;
+        inherit system nixpkgs self;
         website = website.packages.${system}.default;
         puregym-client = puregym-client.packages.${system}.default;
         whisper-packages = whisper-packages.packages.${system};
