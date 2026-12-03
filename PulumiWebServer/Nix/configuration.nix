@@ -2,11 +2,10 @@
   nixpkgs,
   self,
   config,
+  pkgs,
   ...
 }: let
   lib = nixpkgs.lib;
-  # TODO: how can I get this passed in?
-  pkgs = nixpkgs.legacyPackages."x86_64-linux";
   userConfig = lib.importJSON ./config.json;
   sshKeys = lib.importJSON ./ssh-keys.json;
   prometheusCfg = config.services.prometheus-container;
