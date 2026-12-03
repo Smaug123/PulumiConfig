@@ -12,15 +12,20 @@
 in {
   options.services.prometheus-container = {
     enable = lib.mkEnableOption "Prometheus monitoring (containerised)";
+    exposeViaNginx = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = lib.mdDoc "Whether to expose the Prometheus UI through the host nginx instance.";
+    };
     domain = lib.mkOption {
       type = lib.types.str;
       example = "example.com";
-      description = lib.mdDoc "Top-level domain to configure";
+      description = lib.mdDoc "Top-level domain to configure when exposing the Prometheus UI";
     };
     subdomain = lib.mkOption {
       type = lib.types.str;
       default = "prometheus";
-      description = lib.mdDoc "Subdomain for Prometheus web UI";
+      description = lib.mdDoc "Subdomain for the Prometheus web UI when exposed via nginx";
     };
     containerAddress = lib.mkOption {
       type = lib.types.str;
@@ -186,12 +191,15 @@ in {
       };
     };
 
-    # nginx on the host proxies to the container
-    services.nginx.virtualHosts."${cfg.subdomain}.${cfg.domain}" = {
-      forceSSL = true;
-      enableACME = true;
-      locations."/" = {
-        proxyPass = "http://${cfg.containerAddress}:${toString cfg.port}/";
+    # Keep Prometheus private by default. Grafana and scrapers use the internal
+    # container address directly, so nginx is only needed for intentional public exposure.
+    services.nginx.virtualHosts = lib.mkIf cfg.exposeViaNginx {
+      "${cfg.subdomain}.${cfg.domain}" = {
+        forceSSL = true;
+        enableACME = true;
+        locations."/" = {
+          proxyPass = "http://${cfg.containerAddress}:${toString cfg.port}/";
+        };
       };
     };
   };
