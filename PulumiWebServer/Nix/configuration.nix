@@ -1,5 +1,6 @@
 {
   nixpkgs,
+  self,
   config,
   ...
 }: let
@@ -9,10 +10,17 @@
   userConfig = lib.importJSON ./config.json;
   sshKeys = lib.importJSON ./ssh-keys.json;
   prometheusCfg = config.services.prometheus-container;
+  configurationRevision =
+    if self ? rev
+    then self.rev
+    else if self ? dirtyRev
+    then self.dirtyRev
+    else null;
 in {
   imports =
     [
       ./apps/apps.nix
+      ./container-journal.nix
       ./radicale/radicale-container.nix
       ./syncthing/syncthing-container.nix
       ./gitea/gitea-container.nix
@@ -86,8 +94,9 @@ in {
 
   services.json-secrets.enable = true;
 
-  services.journald.extraConfig = "SystemMaxUse=100M";
+  services.journald.settings.Journal.SystemMaxUse = "100M";
 
+  system.configurationRevision = configurationRevision;
   system.stateVersion = "23.05";
 
   nix = {
