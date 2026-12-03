@@ -110,7 +110,9 @@ in {
     # Domain exporter on host
     services.prometheus.exporters.domain = {
       enable = true;
-      extraFlags = ["--config=/etc/domain-exporter/domains.yaml"];
+      # The exporter caches only successful lookups, and the registries rate-limit hard
+      # (Nominet blocks for hours), so query rarely: an expiry date changes about once a year.
+      extraFlags = ["--config=/etc/domain-exporter/domains.yaml" "--cache=24h"];
       # Listen on bridge interface so container can reach it
       listenAddress = hostAddress;
     };
@@ -181,6 +183,9 @@ in {
                     targets = ["${hostAddress}:9222"];
                   }
                 ];
+                # Every scrape on a cache miss is a live registry query, including after
+                # failures, so this bounds how hard we hit the registry while failing.
+                scrape_interval = "1h";
               }
             ]
             ++ cfg.extraScrapeConfigs;

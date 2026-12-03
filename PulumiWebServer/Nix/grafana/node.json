@@ -306,8 +306,8 @@
             "type": "prometheus",
             "uid": "P40645DF18AF953B4"
           },
-          "editorMode": "builder",
-          "expr": "domain_expiry_days",
+          "editorMode": "code",
+          "expr": "last_over_time(domain_expiry_days[2h])",
           "legendFormat": "{{domain}}",
           "range": true,
           "refId": "A"
