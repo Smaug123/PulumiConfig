@@ -83,8 +83,20 @@ jobs:
       - name: Run link checker
         run: nix develop .#ci --command lychee README.md
 
+  nix-eval:
+    name: Evaluate the example NixOS configuration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
+      - name: Enable Nix cache
+        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
+      - name: Evaluate the example server
+        run: nix eval --raw ./PulumiWebServer/Nix#nixosConfigurations.example.config.system.build.toplevel.drvPath
+
   all-required-checks-complete:
-    needs: [check-dotnet-format, check-nix-format, build, shellcheck, linkcheck]
+    needs: [check-dotnet-format, check-nix-format, build, shellcheck, linkcheck, nix-eval]
     # Without always(), this job is skipped when a dependency fails, and GitHub counts a skipped
     # required check as passing. The action fails unless every dependency succeeded.
     if: ${{ always() }}
