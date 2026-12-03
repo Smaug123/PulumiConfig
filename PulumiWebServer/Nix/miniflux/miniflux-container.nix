@@ -53,6 +53,7 @@ in {
     # PostgreSQL on host needs to listen on bridge and allow miniflux connections
     services.postgresql = {
       enable = true;
+      package = pkgs.postgresql_18;
       enableTCPIP = true;
       # Listen on bridge interface for container access
       settings = {
