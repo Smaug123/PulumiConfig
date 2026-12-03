@@ -102,7 +102,14 @@ in {
   nix = {
     settings = {
       auto-optimise-store = true;
+      builders-use-substitutes = true;
       experimental-features = ["nix-command" "flakes"];
+      extra-substituters = [
+        "https://smaug123.cachix.org"
+      ];
+      extra-trusted-public-keys = [
+        "smaug123.cachix.org-1:Nbq3ZdVdovTUXweXB7FCUXl2lCMlBPYcaQ0cAA1OjJ0="
+      ];
     };
     package = pkgs.nixVersions.latest;
     extraOptions = ''
