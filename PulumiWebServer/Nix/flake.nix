@@ -58,7 +58,6 @@
       inherit system;
       specialArgs = {
         inherit system nixpkgs self;
-        website = builtWebsite;
         puregym-client = puregym-client.packages.${system}.default;
         whisper-packages = whisper-packages.packages.${system};
         robocop = robocop.packages.${system}.default;
@@ -67,6 +66,7 @@
       };
       modules = [
         ./configuration.nix
+        {services.nginx-config.website = builtWebsite;}
       ];
     };
     nix.registry.nixpkgs.flake = nixpkgs;
