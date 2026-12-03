@@ -1,7 +1,6 @@
 {
   lib,
   config,
-  website,
   ...
 }: {
   options = {
@@ -25,6 +24,10 @@
         type = lib.types.bool;
         default = true;
         description = lib.mdDoc "Whether to use the staging Let's Encrypt instance";
+      };
+      website = lib.mkOption {
+        type = lib.types.package;
+        description = lib.mdDoc "The built static site to serve at the root of the domain";
       };
     };
   };
@@ -51,7 +54,7 @@
     system.activationScripts = {
       create-website = ''
         mkdir -p /preserve/www
-        ln -sfn ${website} /preserve/www/html
+        ln -sfn ${config.services.nginx-config.website} /preserve/www/html
       '';
     };
 
