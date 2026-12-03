@@ -1,51 +1,25 @@
+# An example server, with placeholder values, to show what a configuration importing this repo's
+# nixosModules.default has to supply, and so that every module can be evaluated without any real
+# server's details. It enables every service.
 {
-  nixpkgs,
-  self,
   config,
+  lib,
   pkgs,
   ...
 }: let
-  lib = nixpkgs.lib;
-  userConfig = lib.importJSON ./config.json;
-  sshKeys = lib.importJSON ./ssh-keys.json;
+  userConfig = lib.importJSON ../config.json;
+  sshKeys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE example"];
   prometheusCfg = config.services.prometheus-container;
-  configurationRevision =
-    if self ? rev
-    then self.rev
-    else if self ? dirtyRev
-    then self.dirtyRev
-    else null;
 in {
-  imports =
-    [
-      ./apps/apps.nix
-      ./container-journal.nix
-      ./radicale/radicale-container.nix
-      ./syncthing/syncthing-container.nix
-      ./gitea/gitea-container.nix
-      ./miniflux/miniflux-container.nix
-      ./userconfig.nix
-      ./nginx/nginx.nix
-      ./woodpecker/woodpecker.nix
-      ./prometheus/prometheus-container.nix
-      ./grafana/grafana-container.nix
-      ./puregym/puregym-container.nix
-      ./robocop/robocop-container.nix
-      ./onatrain/onatrain-container.nix
-      ./secrets/secrets.nix
-      # ./whisper/whisper.nix
-    ]
-    ++ (
-      if true
-      then [
-        ./hardware/digitalocean.nix
-        ./networking/digitalocean.nix
-      ]
-      else [
-        ./hardware/nixbox.nix
-        ./networking/nixbox.nix
-      ]
-    );
+  # Hardware and networking: a real server describes its own machine here.
+  boot.loader.grub.device = "/dev/vda";
+  fileSystems."/" = {
+    device = "/dev/vda1";
+    fsType = "ext4";
+  };
+  _module.args.primaryInterface = "eth0";
+
+  services.nginx-config.website = pkgs.writeTextDir "index.html" "<p>An example site.</p>";
 
   services.radicale-container.enable = true;
   services.radicale-container.domain = userConfig.domain;
@@ -56,7 +30,7 @@ in {
   services.nginx-config.domain = userConfig.domain;
   services.nginx-config.email = userConfig.acmeEmail;
   services.nginx-config.webrootSubdomain = "www";
-  services.nginx-config.staging = false;
+  services.nginx-config.staging = true;
   services.gitea-container.enable = true;
   services.gitea-container.subdomain = "gitea";
   services.gitea-container.domain = userConfig.domain;
@@ -66,8 +40,6 @@ in {
   services.miniflux-container.domain = userConfig.domain;
   services.woodpecker-config.enable = true;
   services.woodpecker-config.domain = userConfig.domain;
-  # A small pun here: we assume that the Gitea/Woodpecker username
-  # is the same as the remote username.
   services.woodpecker-config.admin-users = [userConfig.remoteUsername];
   services.grafana-container.enable = true;
   services.grafana-container.domain = userConfig.domain;
@@ -75,16 +47,14 @@ in {
   services.prometheus-container.enable = true;
   services.prometheus-container.exposeViaNginx = false;
   services.prometheus-container.domain-expiry-domains = [userConfig.domain];
-  services.puregym-container.enable = false;
+  services.puregym-container.enable = true;
   services.puregym-container.domain = userConfig.domain;
   services.puregym-container.subdomain = "puregym";
   services.apps-config.enable = true;
   services.apps-config.subdomain = "apps";
   services.apps-config.domain = userConfig.domain;
-  # services.whisper-config.domain = userConfig.domain;
-  # services.whisper-config.subdomain = "whisper";
   services.syncthing-container.enable = true;
-  services.robocop-container.enable = false;
+  services.robocop-container.enable = true;
   services.robocop-container.subdomain = "robocop";
   services.robocop-container.domain = userConfig.domain;
   services.onatrain-container.enable = true;
@@ -93,47 +63,8 @@ in {
 
   services.json-secrets.enable = true;
 
-  services.journald.settings.Journal.SystemMaxUse = "100M";
-
-  system.configurationRevision = configurationRevision;
   system.stateVersion = "23.05";
-
-  nix = {
-    settings = {
-      auto-optimise-store = true;
-      builders-use-substitutes = true;
-      experimental-features = ["nix-command" "flakes"];
-      extra-substituters = [
-        "https://smaug123.cachix.org"
-      ];
-      extra-trusted-public-keys = [
-        "smaug123.cachix.org-1:Nbq3ZdVdovTUXweXB7FCUXl2lCMlBPYcaQ0cAA1OjJ0="
-      ];
-    };
-    package = pkgs.nixVersions.latest;
-    extraOptions = ''
-      experimental-features = ca-derivations flakes
-    '';
-  };
-
-  boot.tmp.cleanOnBoot = true;
-  zramSwap.enable = true;
   networking.hostName = userConfig.name;
-  services.openssh.enable = true;
   users.users.root.openssh.authorizedKeys.keys = sshKeys;
-
-  virtualisation.docker = {
-    enable = true;
-  };
-
   users.extraGroups.docker.members = [userConfig.remoteUsername];
-
-  security.pam.loginLimits = [
-    {
-      domain = "*";
-      type = "soft";
-      item = "nofile";
-      value = "8192";
-    }
-  ];
 }
