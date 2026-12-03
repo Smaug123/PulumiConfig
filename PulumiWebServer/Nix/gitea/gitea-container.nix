@@ -140,12 +140,12 @@ in {
               ROOT_URL = "https://${cfg.subdomain}.${cfg.domain}/";
               HTTP_PORT = cfg.port;
               HTTP_ADDR = "0.0.0.0";
-              DOMAIN = "${cfg.subdomain}.${cfg.domain}";
             };
             service = {
               REGISTER_EMAIL_CONFIRM = true;
               DISABLE_REGISTRATION = true;
               COOKIE_SECURE = true;
+              REQUIRE_SIGNIN_VIEW = "expensive";
             };
             webhook = {
               ALLOWED_HOST_LIST = "external,loopback";
@@ -203,6 +203,11 @@ in {
     services.nginx.virtualHosts."${cfg.subdomain}.${cfg.domain}" = {
       forceSSL = true;
       enableACME = true;
+      extraConfig = ''
+        if ($http_user_agent ~* "meta-externalagent") {
+          return 403;
+        }
+      '';
       locations."/" = {
         proxyPass = "http://${containerAddress}:${toString cfg.port}/";
       };
