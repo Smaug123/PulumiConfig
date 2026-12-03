@@ -103,6 +103,11 @@ in {
         services.grafana = {
           enable = true;
           dataDir = dataDir;
+          # Grafana (by v13) no longer bundles core datasources such as Prometheus;
+          # it instead downloads them from grafana.com at startup, which fails in
+          # this container (no DNS), leaving every panel with "No data".
+          # Setting this also disables that runtime preinstaller.
+          declarativePlugins = with pkgs.grafanaPlugins; [prometheus];
           settings = {
             server = {
               domain = "${cfg.subdomain}.${cfg.domain}";
