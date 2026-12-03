@@ -40,7 +40,10 @@ in {
   services.miniflux-container.domain = userConfig.domain;
   services.woodpecker-config.enable = true;
   services.woodpecker-config.domain = userConfig.domain;
-  services.woodpecker-config.admin-users = [userConfig.remoteUsername];
+  # Woodpecker signs users in through Gitea, so these are Gitea usernames: nothing ties them to the
+  # server's Unix user, and Nix can't check them against the Gitea admin account, whose name is a
+  # secret read at runtime.
+  services.woodpecker-config.admin-users = ["example-gitea-user"];
   services.grafana-container.enable = true;
   services.grafana-container.domain = userConfig.domain;
   services.grafana-container.prometheusUrl = "http://${prometheusCfg.containerAddress}:${toString prometheusCfg.port}";
