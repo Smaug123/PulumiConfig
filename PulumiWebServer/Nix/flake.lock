@@ -265,11 +265,11 @@
         "scripts": "scripts_2"
       },
       "locked": {
-        "lastModified": 1792751452,
-        "narHash": "sha256-DI3Ba6JF5fICjleJSexBDCQIcNV0n59/oa8enngWQew=",
+        "lastModified": 1796336932,
+        "narHash": "sha256-2YoY0DqOf2QVWPZsYox7kVMqGljcO1J557bLo/C1AHU=",
         "ref": "refs/heads/main",
-        "rev": "f796a7c9fab89d2c0eedd5d317867a67c909d583",
-        "revCount": 29,
+        "rev": "87eb65c94ff3c386256c64637487186c52b30ec9",
+        "revCount": 30,
         "type": "git",
         "url": "file:/Users/patrick/Desktop/website/static-site-images"
       },
@@ -719,11 +719,11 @@
         "scripts": "scripts_4"
       },
       "locked": {
-        "lastModified": 1794437112,
-        "narHash": "sha256-PR9aRoh2TIxLqw3lOe9PUeXG/Rf0jxz19mqJh6c+/r0=",
+        "lastModified": 1796338348,
+        "narHash": "sha256-JwMtLq4VHRTUzaeuPlfb/2de/31G0zMZXnFfFANuYiw=",
         "owner": "Smaug123",
         "repo": "static-site-pipeline",
-        "rev": "d48bc82bc22fbe88ec3258b26eee4f2b43eab659",
+        "rev": "a4b73ca818cf79823dfce81bde910745478570c0",
         "type": "github"
       },
       "original": {
