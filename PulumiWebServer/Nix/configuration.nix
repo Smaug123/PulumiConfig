@@ -1,5 +1,6 @@
 {
   nixpkgs,
+  self,
   config,
   ...
 }: let
@@ -9,6 +10,12 @@
   userConfig = lib.importJSON ./config.json;
   sshKeys = lib.importJSON ./ssh-keys.json;
   prometheusCfg = config.services.prometheus-container;
+  configurationRevision =
+    if self ? rev
+    then self.rev
+    else if self ? dirtyRev
+    then self.dirtyRev
+    else null;
 in {
   imports =
     [
@@ -88,6 +95,7 @@ in {
 
   services.journald.extraConfig = "SystemMaxUse=100M";
 
+  system.configurationRevision = configurationRevision;
   system.stateVersion = "23.05";
 
   nix = {
