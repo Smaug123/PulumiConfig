@@ -1,3 +1,6 @@
+# shellcheck shell=bash
+# No shebang: writeShellApplication supplies one, along with errexit, nounset and pipefail.
+#
 # Usage: domain-expiry OUTPUT_DIR DOMAIN...
 #
 # Looks up each domain's expiry date over RDAP and writes it to OUTPUT_DIR/DOMAIN.prom for node
