@@ -111,7 +111,7 @@ in
       with subtest("every site's backend answers"):
           for site in sites:
               client.wait_until_succeeds(
-                  f"code=$(curl --silent --insecure --output /dev/null --write-out '%{{http_code}}' "
+                  "code=$(curl --silent --insecure --output /dev/null --write-out '%{http_code}' "
                   + f"--resolve '{site}:443:${serverIPv4}' https://{site}/); "
                   + "echo \"$code\"; [ \"$code\" -ge 200 ] && [ \"$code\" -lt 500 ]",
                   timeout=300,
