@@ -150,11 +150,12 @@ in
                   + f"--resolve '{site}:443:${serverIPv4}' https://{site}/ || true"
               ))
 
-          # The containers' journals don't reach the console, so print the failed units' logs, from
-          # the host and from every container.
+          # The containers' journals don't reach the console, so print the logs of units which have
+          # failed or haven't finished starting, from the host and from every container.
           def print_failures(machine_flag: str) -> None:
               print(server.execute(
-                  f"for u in $(systemctl {machine_flag} --failed --plain --no-legend | cut -d' ' -f1); do "
+                  f"for u in $(systemctl {machine_flag} list-units --all --plain --no-legend "
+                  + "--state=failed,activating,auto-restart,deactivating | cut -d' ' -f1); do "
                   + f"echo \"== {machine_flag} $u\"; journalctl {machine_flag} -u \"$u\" -n 40 --no-pager; done"
               )[1])
 
