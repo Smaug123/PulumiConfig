@@ -67,14 +67,17 @@ in
     ];
     missingSites = builtins.filter (site: !(builtins.elem site virtualHosts)) (expectedFileSites ++ expectedProxiedSites);
 
-    notProbed = [
-      # localhost serves nginx's status page to Prometheus, and isn't a site.
-      "localhost"
-      # onatrain's server fetches the list of stations from National Rail before it listens, and
-      # exits if it can't, which it can't without the internet.
-      (onDomain s.onatrain-container.subdomain)
-    ];
-    sites = builtins.filter (name: !(builtins.elem name notProbed)) virtualHosts;
+    # The containers which the example's services should run, likewise not taken from the
+    # configuration under test.
+    expectedContainers = ["gitea" "grafana" "miniflux" "onatrain" "prometheus" "puregym" "radicale" "robocop" "syncthing"];
+    missingContainers = builtins.filter (c: !(builtins.elem c containers)) expectedContainers;
+
+    # localhost serves nginx's status page to Prometheus, and isn't a site.
+    sites = builtins.filter (name: name != "localhost") virtualHosts;
+    # onatrain's server fetches the list of stations from National Rail before it listens, and exits
+    # if it can't, which it can't without the internet. Its site must still be answered by its own
+    # virtual host, which must try to reach it, but the attempt is expected to fail.
+    offlineSites = [(onDomain s.onatrain-container.subdomain)];
     # Sites beyond the expected ones are proxied if nginx's configuration says so.
     proxies = name:
       lib.any (location: location.proxyPass != null || lib.hasInfix "grpc_pass" location.extraConfig)
@@ -108,7 +111,7 @@ in
       # no upstream status. Each probe sends an X-Probe header, so that the test reads the line for
       # that request.
       services.nginx.appendHttpConfig = ''
-        log_format probe '$http_x_probe $status $upstream_status $server_name';
+        log_format probe '$http_x_probe $server_name $status $upstream_status';
         access_log /var/log/nginx/probe.log probe;
       '';
 
@@ -149,11 +152,13 @@ in
       };
     };
 
-    testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}"; ''
+    testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}";
+    assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}"; ''
       import json
 
       sites = json.loads('${builtins.toJSON sites}')
       proxied_sites = set(json.loads('${builtins.toJSON proxiedSites}'))
+      offline_sites = set(json.loads('${builtins.toJSON offlineSites}'))
       containers = json.loads('${builtins.toJSON containers}')
 
       start_all()
@@ -202,16 +207,20 @@ in
               if exit_code != 0:
                   return f"no response (curl exited {exit_code})"
               status = int(output)
+              # The upstream status is last because it can have several values, such as "502, 200"
+              # when nginx retried another of the backend's addresses.
               logged = server.succeed(
-                  f"awk -v id={probe_id} '$1 == id {{ print $3, $4 }}' /var/log/nginx/probe.log",
+                  f"awk -v id={probe_id} '$1 == id {{ $1 = \"\"; print }}' /var/log/nginx/probe.log",
                   timeout=30,
-              ).split()
-              upstream, server_name = logged if len(logged) == 2 else ("", "")
+              ).strip().split(maxsplit=2)
+              server_name, upstream = (logged[0], logged[2]) if len(logged) == 3 else ("", "")
               if server_name != site:
                   return f"status {status}, answered by {server_name or 'no logged virtual host'}"
+              if site in offline_sites:
+                  return "ok" if upstream not in ("", "-") else f"status {status}, no upstream attempted"
               if site in proxied_sites:
-                  ok = 200 <= status < 500 and upstream != "-"
-                  return "ok" if ok else f"status {status}, upstream status {upstream}"
+                  ok = 200 <= status < 500 and upstream not in ("", "-")
+                  return "ok" if ok else f"status {status}, upstream status {upstream or 'none'}"
               return "ok" if 200 <= status < 400 else f"status {status}"
 
           # The containers' journals don't reach the console, so print the logs of units which have
