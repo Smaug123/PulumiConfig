@@ -1,14 +1,25 @@
 """Property tests for parsing a DigitalOcean droplet's metadata into the description the Nix module reads."""
 
+import argparse
 import ipaddress
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 from hypothesis import given, strategies as st
 
-from provision import Droplet, droplet_json, droplet_mismatches, existing_droplet, extra_file_path, parse_metadata, public_ipv4
+from provision import (
+    Droplet,
+    droplet_json,
+    droplet_mismatches,
+    existing_droplet,
+    extra_file_path,
+    parse_metadata,
+    public_ipv4,
+    secrets_ciphertext,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -218,3 +229,55 @@ def test_an_existing_droplet_of_the_same_name_is_found() -> None:
     assert existing_droplet(droplets, "rehearsal") == 2
     assert existing_droplet(droplets, "other") is None
     assert existing_droplet([], "rehearsal") is None
+
+
+def age_key(directory: Path, name: str) -> Path:
+    key = directory / name
+    subprocess.run(["age-keygen", "-o", str(key)], capture_output=True, check=True)
+    return key
+
+
+def encrypted_to(key: Path, plaintext: bytes) -> bytes:
+    recipient = subprocess.run(["age-keygen", "-y", str(key)], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["age", "-r", recipient], input=plaintext, capture_output=True, check=True).stdout
+
+
+def decrypted_with(key: Path, ciphertext: bytes) -> bytes:
+    return subprocess.run(["age", "-d", "-i", str(key)], input=ciphertext, capture_output=True, check=True).stdout
+
+
+def install_args(key: Path, secrets: Path | None = None, encrypted: Path | None = None) -> argparse.Namespace:
+    return argparse.Namespace(age_key=key, secrets=secrets, encrypted_secrets=encrypted)
+
+
+SECRETS = b'{"radicale": {"user": "someone"}}'
+
+
+def test_plaintext_secrets_are_encrypted_to_the_key(tmp_path: Path) -> None:
+    key = age_key(tmp_path, "key")
+    (tmp_path / "secrets.json").write_bytes(SECRETS)
+    assert decrypted_with(key, secrets_ciphertext(install_args(key, secrets=tmp_path / "secrets.json"))) == SECRETS
+
+
+def test_encrypted_secrets_are_passed_on_unchanged(tmp_path: Path) -> None:
+    key = age_key(tmp_path, "key")
+    ciphertext = encrypted_to(key, SECRETS)
+    (tmp_path / "secrets.json.age").write_bytes(ciphertext)
+    assert secrets_ciphertext(install_args(key, encrypted=tmp_path / "secrets.json.age")) == ciphertext
+
+
+def test_secrets_encrypted_to_another_key_are_rejected(tmp_path: Path) -> None:
+    key, other = age_key(tmp_path, "key"), age_key(tmp_path, "other")
+    (tmp_path / "secrets.json.age").write_bytes(encrypted_to(other, SECRETS))
+    with pytest.raises(RuntimeError, match="don't decrypt"):
+        secrets_ciphertext(install_args(key, encrypted=tmp_path / "secrets.json.age"))
+
+
+def test_secrets_which_are_not_json_are_rejected(tmp_path: Path) -> None:
+    key = age_key(tmp_path, "key")
+    (tmp_path / "secrets.json.age").write_bytes(encrypted_to(key, b"radicale_user: ENC[AES256_GCM,data:...]"))
+    with pytest.raises(RuntimeError, match="not to JSON"):
+        secrets_ciphertext(install_args(key, encrypted=tmp_path / "secrets.json.age"))
+    (tmp_path / "secrets.json").write_text("not json")
+    with pytest.raises(ValueError):
+        secrets_ciphertext(install_args(key, secrets=tmp_path / "secrets.json"))
