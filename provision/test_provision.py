@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from hypothesis import given, strategies as st
 
-from provision import Droplet, droplet_json, parse_metadata
+from provision import Droplet, droplet_json, parse_metadata, public_ipv4
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -162,3 +162,20 @@ def test_the_example_configurations_droplet_is_what_this_writes_for_the_example_
     metadata = json.loads((Path(__file__).parent / "example-metadata.json").read_text())
     example = json.loads((REPO / "PulumiWebServer/Nix/example/droplet.json").read_text())
     assert droplet_json(parsed(metadata)) == example
+
+
+def test_the_public_address_is_read_from_doctls_output() -> None:
+    droplet = {
+        "id": 1,
+        "networks": {
+            "v4": [
+                {"ip_address": "10.110.0.2", "type": "private"},
+                {"ip_address": "192.0.2.10", "type": "public"},
+            ],
+            "v6": [{"ip_address": "2001:db8::10", "type": "public"}],
+        },
+    }
+    assert public_ipv4([droplet]) == "192.0.2.10"
+    assert isinstance(public_ipv4([droplet, droplet]), list)
+    assert isinstance(public_ipv4([{"networks": {"v4": []}}]), list)
+    assert isinstance(public_ipv4({}), list)

@@ -1,27 +1,47 @@
 #!/usr/bin/env python3
 """
-Describe a DigitalOcean droplet's network interfaces for the digitalocean-networking NixOS module.
+Create a DigitalOcean droplet and install a NixOS configuration on it.
 
 Usage:
-    ./provision.py metadata root@203.0.113.7 ~/Documents/GitHub/server-config/droplet.json
+    ./provision.py create NAME FLAKE/NAME/droplet.json --ssh-key FINGERPRINT
+    # Commit droplet.json, and give FLAKE a nixosConfigurations.NAME which uses it with
+    # nixosModules.digitalocean-disk; then:
+    ./provision.py install FLAKE NAME root@IP --secrets SECRETS.json
 
-DigitalOcean doesn't run DHCP for droplets' public addresses, so a NixOS droplet configures them
-statically. This fetches the droplet's metadata over SSH (it's only served to the droplet itself),
-checks it, and writes just the interfaces' MAC addresses, addresses, prefix lengths and gateways,
-with addresses in canonical form.
+    ./provision.py metadata root@203.0.113.7 droplet.json   # describe an existing droplet
+
+`create` makes an Ubuntu droplet (nixos-anywhere replaces Ubuntu, but needs something running to
+start from), waits for SSH, and describes the droplet's network interfaces. DigitalOcean doesn't run
+DHCP for droplets' public addresses, so a NixOS droplet configures them statically: this fetches the
+droplet's metadata over SSH (it's only served to the droplet itself), checks it, and writes just the
+interfaces' MAC addresses, addresses, prefix lengths and gateways, in canonical form, for the
+digitalocean-networking module.
+
+`install` builds the configuration on BUILD_HOST (as deploy.sh does), then runs nixos-anywhere,
+which partitions the disk with disko and installs the system. It puts the age key and the secrets,
+encrypted to that key, in /etc, so that they decrypt on first boot. It erases the droplet's disk.
+
+`create` needs doctl, authenticated with `doctl auth init`; `install` needs nixos-anywhere and age.
+The repository's dev shell has them all.
 """
 
 import argparse
 import ipaddress
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 METADATA_URL = "http://169.254.169.254/metadata/v1.json"
+# As Pulumi created the droplet: nixos-anywhere replaces the image, which only has to boot.
+DROPLET_IMAGE = "ubuntu-24-04-x64"
 MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 
 
@@ -158,32 +178,152 @@ def droplet_json(droplet: Droplet) -> dict[str, Any]:
     return {"public": interface(droplet.public), "private": interface(droplet.private)}
 
 
+def public_ipv4(droplets: Any) -> str | list[str]:
+    """The public IPv4 address of the one droplet in `doctl compute droplet create --output json`."""
+    try:
+        [droplet] = droplets
+        addresses = [n["ip_address"] for n in droplet["networks"]["v4"] if n["type"] == "public"]
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"unexpected output from doctl: {e!r}"]
+    if len(addresses) != 1:
+        return [f"expected one public IPv4 address, found {addresses}"]
+    return str(ipaddress.IPv4Address(addresses[0]))
+
+
 # Everything below performs effects.
 
 
-def fetch_metadata(host: str) -> dict[str, Any]:
-    result = subprocess.run(["ssh", host, f"curl -fsS {METADATA_URL}"], capture_output=True, text=True)
+def run(argv: list[str]) -> str:
+    result = subprocess.run(argv, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"couldn't fetch the metadata from {host}:\n{result.stderr}")
-    metadata: dict[str, Any] = json.loads(result.stdout)
+        raise RuntimeError(f"{argv[0]} failed:\n{result.stderr}")
+    return result.stdout
+
+
+def fetch_metadata(host: str, ssh_options: list[str]) -> dict[str, Any]:
+    metadata: dict[str, Any] = json.loads(run(["ssh", *ssh_options, host, f"curl -fsS {METADATA_URL}"]))
     return metadata
+
+
+def describe(host: str, ssh_options: list[str], output: Path) -> int:
+    droplet = parse_metadata(fetch_metadata(host, ssh_options))
+    if isinstance(droplet, list):
+        print("The droplet's metadata isn't as expected:", *droplet, sep="\n  ", file=sys.stderr)
+        return 1
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(droplet_json(droplet), indent=2) + "\n")
+    print(f"Wrote {output}")
+    return 0
+
+
+def wait_for_ssh(host: str, ssh_options: list[str], attempts: int = 30, delay: int = 10) -> None:
+    for _ in range(attempts):
+        if subprocess.run(["ssh", *ssh_options, "-o", "ConnectTimeout=10", host, "true"], capture_output=True).returncode == 0:
+            return
+        time.sleep(delay)
+    raise RuntimeError(f"couldn't SSH to {host} after {attempts} attempts")
+
+
+def create(args: argparse.Namespace) -> int:
+    droplets = json.loads(
+        run(
+            [
+                "doctl", "compute", "droplet", "create", args.name,
+                "--region", args.region, "--size", args.size, "--image", DROPLET_IMAGE,
+                "--ssh-keys", ",".join(args.ssh_key), "--enable-ipv6", "--wait", "--output", "json",
+            ]
+        )
+    )
+    ip = public_ipv4(droplets)
+    if isinstance(ip, list):
+        print(*ip, sep="\n", file=sys.stderr)
+        return 1
+    print(f"Created {args.name} at {ip}")
+    host = f"root@{ip}"
+    # Trust the new droplet's Ubuntu host key on first use, but don't record it in ~/.ssh/known_hosts:
+    # installing NixOS replaces it.
+    with tempfile.TemporaryDirectory() as directory:
+        ssh_options = ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={directory}/known_hosts"]
+        wait_for_ssh(host, ssh_options)
+        return describe(host, ssh_options, args.output)
+
+
+def realise(build_host: str, drv: str) -> str:
+    [out] = run(["ssh", build_host, "nix-store", "--realise", drv]).split()
+    return out
+
+
+def install(args: argparse.Namespace) -> int:
+    build = f"{args.flake}#nixosConfigurations.{json.dumps(args.configuration)}.config.system.build"
+    drvs = [run(["nix", "eval", "--raw", f"{build}.{part}.drvPath"]) for part in ("toplevel", "diskoScript")]
+    # Build on the builder rather than dispatching to it from here, for the reason deploy.sh gives.
+    builder = f"ssh-ng://{args.build_host}"
+    run(["nix", "copy", "--derivation", "--to", builder, *drvs])
+    toplevel, disko = (realise(args.build_host, drv) for drv in drvs)
+    run(["nix", "copy", "--from", builder, toplevel, disko])
+
+    recipient = run(["age-keygen", "-y", str(args.age_key)]).strip()
+    with tempfile.TemporaryDirectory() as extra:
+        etc = Path(extra) / "etc"
+        etc.mkdir()
+        key = etc / "age-key.txt"
+        shutil.copyfile(args.age_key, key)
+        os.chmod(key, 0o600)
+        encrypted = subprocess.run(["age", "-r", recipient, str(args.secrets)], capture_output=True, check=True).stdout
+        (etc / "secrets.json.age").write_bytes(encrypted)
+        os.chmod(etc / "secrets.json.age", 0o600)
+        # nixos-anywhere is interactive (it asks to trust the droplet's host key), so it gets the terminal.
+        result = subprocess.run(
+            ["nixos-anywhere", "--store-paths", disko, toplevel, "--extra-files", extra, args.host]
+        )
+    if result.returncode != 0:
+        return result.returncode
+    ip = args.host.split("@")[-1]
+    print(f"Installed. The droplet's host key has changed; forget the old one with: ssh-keygen -R {ip}")
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    metadata = commands.add_parser("metadata", help="describe a running droplet's network interfaces")
-    metadata.add_argument("host", help="where to SSH to, such as root@203.0.113.7")
-    metadata.add_argument("output", type=Path, help="the file to write, such as droplet.json in the server's flake")
-    args = parser.parse_args()
 
-    droplet = parse_metadata(fetch_metadata(args.host))
-    if isinstance(droplet, list):
-        print("The droplet's metadata isn't as expected:", *droplet, sep="\n  ", file=sys.stderr)
-        return 1
-    args.output.write_text(json.dumps(droplet_json(droplet), indent=2) + "\n")
-    print(f"Wrote {args.output}")
-    return 0
+    create_parser = commands.add_parser("create", help="create a droplet and describe its network interfaces")
+    create_parser.add_argument("name", help="the droplet's name")
+    create_parser.add_argument("output", type=Path, help="where to write the droplet's description")
+    create_parser.add_argument(
+        "--ssh-key", action="append", required=True,
+        help="the fingerprint of an SSH key in your DigitalOcean account (`doctl compute ssh-key list`); repeatable",
+    )
+    create_parser.add_argument("--region", default="lon1")
+    create_parser.add_argument("--size", default="s-1vcpu-2gb")
+
+    install_parser = commands.add_parser("install", help="install a NixOS configuration on a droplet, erasing it")
+    install_parser.add_argument("flake", help="the flake holding the configuration")
+    install_parser.add_argument("configuration", help="which of the flake's nixosConfigurations")
+    install_parser.add_argument("host", help="where to SSH to, such as root@203.0.113.7")
+    install_parser.add_argument("--secrets", type=Path, required=True, help="the plaintext secrets JSON")
+    install_parser.add_argument(
+        "--age-key", type=Path, default=Path.home() / ".age" / "secrets-key.txt",
+        help="the age key the server decrypts the secrets with (default: ~/.age/secrets-key.txt)",
+    )
+    install_parser.add_argument(
+        "--build-host", default=os.environ.get("BUILD_HOST", "root@rosetta-builder"),
+        help="where to build; must build x86_64-linux and aarch64-linux (default: $BUILD_HOST or root@rosetta-builder)",
+    )
+
+    metadata_parser = commands.add_parser("metadata", help="describe an existing droplet's network interfaces")
+    metadata_parser.add_argument("host", help="where to SSH to, such as root@203.0.113.7")
+    metadata_parser.add_argument("output", type=Path, help="where to write the droplet's description")
+
+    args = parser.parse_args()
+    match args.command:
+        case "create":
+            return create(args)
+        case "install":
+            return install(args)
+        case "metadata":
+            return describe(args.host, [], args.output)
+    raise AssertionError(args.command)
 
 
 if __name__ == "__main__":
