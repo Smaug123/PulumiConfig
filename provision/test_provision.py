@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from hypothesis import given, strategies as st
 
-from provision import Droplet, droplet_json, droplet_mismatches, extra_file_path, parse_metadata, public_ipv4
+from provision import Droplet, droplet_json, droplet_mismatches, existing_droplet, extra_file_path, parse_metadata, public_ipv4
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -210,3 +210,10 @@ def test_a_configured_path_becomes_a_path_under_the_new_root(path: str, expected
 def test_a_configured_path_must_be_an_absolute_file_path(path: str) -> None:
     with pytest.raises(ValueError):
         extra_file_path(path)
+
+
+def test_an_existing_droplet_of_the_same_name_is_found() -> None:
+    droplets = [{"id": 1, "name": "server"}, {"id": 2, "name": "rehearsal"}]
+    assert existing_droplet(droplets, "rehearsal") == 2
+    assert existing_droplet(droplets, "other") is None
+    assert existing_droplet([], "rehearsal") is None

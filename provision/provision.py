@@ -25,10 +25,11 @@ with disko and installs the system, copying it straight from BUILD_HOST. It puts
 secrets, encrypted to that key, where the configuration's json-secrets module reads them, so that
 they decrypt on first boot.
 
-nixos-anywhere turns off host key checking for its own connections (it has to: booting its
-installer by kexec changes the host key), so the check above is the only authentication of the
-target. A machine which took over the droplet's address between the check and nixos-anywhere's
-first connection would receive the age key.
+nixos-anywhere turns off host key checking for all its own connections (booting its installer by
+kexec changes the host key), including the one which carries the age key and the encrypted secrets,
+so the check above authenticates the droplet only before installation starts. An attacker able to
+intercept SSH to the droplet's address during the install would receive the age key, and with it
+the secrets.
 
 `create` needs doctl, authenticated with `doctl auth init`; `install` needs nixos-anywhere and age.
 The repository's dev shell has them all.
@@ -199,6 +200,11 @@ def public_ipv4(droplets: Any) -> str | list[str]:
     return str(ipaddress.IPv4Address(addresses[0]))
 
 
+def existing_droplet(droplets: list[dict[str, Any]], name: str) -> int | None:
+    """The ID of a droplet named `name` in `doctl compute droplet list --output json`, if any."""
+    return next((d["id"] for d in droplets if d["name"] == name), None)
+
+
 def droplet_mismatches(expected: Any, actual: Droplet) -> list[str]:
     """Where `expected`, a configuration's digitalocean-networking droplet description, differs from
     the droplet `actual`."""
@@ -264,6 +270,16 @@ def wait_for_ssh(host: str, ssh_options: list[str], attempts: int = 30, delay: i
 
 
 def create(args: argparse.Namespace) -> int:
+    # DigitalOcean allows several droplets of one name, so a retry after a failure would otherwise
+    # pay for a second droplet.
+    existing = existing_droplet(json.loads(run(["doctl", "compute", "droplet", "list", "--output", "json"])), args.name)
+    if existing is not None:
+        print(
+            f"A droplet named {args.name} already exists (ID {existing}). Describe it with "
+            f"`provision.py metadata ... --known-hosts ...`, or delete it with `doctl compute droplet delete {existing}`.",
+            file=sys.stderr,
+        )
+        return 1
     droplets = json.loads(
         run(
             [
@@ -284,9 +300,18 @@ def create(args: argparse.Namespace) -> int:
     known_hosts = args.output.with_name("known_hosts")
     known_hosts.parent.mkdir(parents=True, exist_ok=True)
     ssh_options = ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}"]
-    wait_for_ssh(host, ssh_options)
-    print(f"Recorded the droplet's host key in {known_hosts}")
-    return describe(host, ssh_options, args.output)
+    try:
+        wait_for_ssh(host, ssh_options)
+        print(f"Recorded the droplet's host key in {known_hosts}")
+        return describe(host, ssh_options, args.output)
+    except RuntimeError:
+        print(
+            f"The droplet {args.name} exists, and is billed, but describing it failed. Retry with\n"
+            f"  provision.py metadata {host} {args.output} --known-hosts {known_hosts}\n"
+            f"or delete it with `doctl compute droplet delete {args.name}`.",
+            file=sys.stderr,
+        )
+        raise
 
 
 def realise(build_host: str, drv: str) -> str:
@@ -296,7 +321,11 @@ def realise(build_host: str, drv: str) -> str:
 
 def install(args: argparse.Namespace) -> int:
     configuration = f"{args.flake}#nixosConfigurations.{json.dumps(args.configuration)}.config"
-    expected = json.loads(run(["nix", "eval", "--json", f"{configuration}.services.digitalocean-networking.droplet"]))
+    networking = f"{configuration}.services.digitalocean-networking"
+    if json.loads(run(["nix", "eval", "--json", f"{networking}.enable"])) is not True:
+        print(f"{args.configuration} doesn't enable digitalocean-networking, so it wouldn't be reachable; not installing.", file=sys.stderr)
+        return 1
+    expected = json.loads(run(["nix", "eval", "--json", f"{networking}.droplet"]))
     key_path, secrets_path = (
         extra_file_path(run(["nix", "eval", "--raw", f"{configuration}.services.json-secrets.{option}", "--apply", "toString"]))
         for option in ("ageKeyFile", "encryptedSecretsFile")
@@ -377,6 +406,9 @@ def main() -> int:
     metadata_parser = commands.add_parser("metadata", help="describe an existing droplet's network interfaces")
     metadata_parser.add_argument("host", help="where to SSH to, such as root@203.0.113.7")
     metadata_parser.add_argument("output", type=Path, help="where to write the droplet's description")
+    metadata_parser.add_argument(
+        "--known-hosts", type=Path, help="check the droplet's host key against this file, recording it if it's new"
+    )
 
     args = parser.parse_args()
     match args.command:
@@ -385,7 +417,10 @@ def main() -> int:
         case "install":
             return install(args)
         case "metadata":
-            return describe(args.host, [], args.output)
+            known_hosts = [] if args.known_hosts is None else [
+                "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={args.known_hosts}"
+            ]
+            return describe(args.host, known_hosts, args.output)
     raise AssertionError(args.command)
 
 
