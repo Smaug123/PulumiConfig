@@ -56,7 +56,9 @@ class Desired:
 @dataclass(frozen=True)
 class DesiredZone:
     """Records which parse_desired has checked: each name and type at most once, a CNAME alone at
-    its name, every name inside the zone, and names and contents in Cloudflare's normal form."""
+    its name, every name inside the zone, no CNAME loop among these records (a chain through records
+    dns-sync doesn't own, which can change at any time, isn't checked), and names and contents in
+    Cloudflare's normal form."""
 
     zone: str
     records: frozenset[Desired]
@@ -65,7 +67,8 @@ class DesiredZone:
 @dataclass(frozen=True)
 class Existing:
     """A record in Cloudflare, of any type, with its name and content in Cloudflare's normal form.
-    `modified_on` changes whenever anything about the record does, including fields not modelled here."""
+    `revision` holds Cloudflare's modified_on and tags_modified_on, which between them change
+    whenever anything about the record does, including fields not modelled here."""
 
     id: str
     name: str
@@ -74,7 +77,7 @@ class Existing:
     ttl: int
     proxied: bool
     comment: str | None
-    modified_on: str
+    revision: tuple[str, str | None]
 
     @property
     def managed(self) -> bool:
@@ -135,6 +138,14 @@ def is_dns_name(name: str, wildcard: bool = False) -> bool:
     return len(name) <= 253 and all(LABEL.fullmatch(label) for label in labels)
 
 
+def is_ip_address(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
 def cname_loops(records: Iterable[Desired]) -> list[str]:
     """The names whose CNAME chain, within `records`, comes back round to a name already on it."""
     targets = {d.name: d.content for d in records if d.type == "CNAME"}
@@ -190,6 +201,9 @@ def parse_desired(zone: str, records: Sequence[dict[str, Any]]) -> DesiredZone |
         if type_ == "CNAME" and not is_dns_name(content):
             errors.append(f"{name}: the CNAME's target {content!r} isn't a valid DNS name in ASCII")
             continue
+        if type_ == "CNAME" and is_ip_address(content):
+            errors.append(f"{name}: the CNAME's target {content!r} is an IP address")
+            continue
         parsed.append(Desired(name, type_, content, int(r["ttl"]), bool(r["proxied"])))
 
     names = [d.name for d in parsed]
@@ -217,7 +231,7 @@ def parse_existing(record: dict[str, Any]) -> Existing:
         ttl=int(record["ttl"]),
         proxied=bool(record.get("proxied", False)),
         comment=record.get("comment"),
-        modified_on=record["modified_on"],
+        revision=(record["modified_on"], record.get("tags_modified_on")),
     )
 
 
@@ -293,7 +307,8 @@ def describe(change: Change) -> str:
 
 
 def eval_desired(flake: str, configuration: str) -> tuple[str, list[dict[str, Any]]]:
-    attribute = f"{flake}#nixosConfigurations.{configuration}.config.services.public-dns"
+    # Quoted, so that a configuration named like a domain is one attribute rather than a path.
+    attribute = f"{flake}#nixosConfigurations.{json.dumps(configuration)}.config.services.public-dns"
     result = subprocess.run(
         ["nix", "eval", "--json", "--no-update-lock-file", attribute, "--apply", "c: if c.enable then {inherit (c) zone records;} else null"],
         capture_output=True,
@@ -344,7 +359,7 @@ class Cloudflare:
             page += 1
 
     def _check_unchanged(self, zone_id: str, record: Existing) -> None:
-        # Existing includes modified_on, so this also catches changes to fields dns-sync doesn't model.
+        # Existing includes the revision, so this also catches changes to fields dns-sync doesn't model.
         current = parse_existing(self._request("GET", f"/zones/{zone_id}/dns_records/{record.id}")["result"])
         if current != record:
             raise RuntimeError(f"{record.type} {record.name} changed after the plan was made; stopping. Now: {current}")

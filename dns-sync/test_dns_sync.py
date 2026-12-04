@@ -58,10 +58,10 @@ def apply_change(zone: Zone, change: Create | Update | Delete, new_id: str) -> Z
     zone = dict(zone)
     match change:
         case Create(record=d):
-            zone[new_id] = Existing(new_id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER, f"modified-{new_id}")
+            zone[new_id] = Existing(new_id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER, (f"modified-{new_id}", None))
         case Update(before=e, after=d):
             assert e.id in zone, "updated a record which doesn't exist"
-            zone[e.id] = Existing(e.id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER, f"modified-{new_id}")
+            zone[e.id] = Existing(e.id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER, (f"modified-{new_id}", None))
         case Delete(record=e):
             assert e.id in zone, "deleted a record which doesn't exist"
             del zone[e.id]
@@ -141,7 +141,7 @@ def zones(draw: st.DrawFn) -> Zone:
                 ttl=draw(st.sampled_from([1, 60])),
                 proxied=draw(st.booleans()),
                 comment=draw(st.sampled_from(COMMENTS)),
-                modified_on="original",
+                revision=("original", None),
             )
 
         if draw(st.booleans()):
@@ -312,6 +312,7 @@ def record_json(name: str, type_: str = "A", content: str = "192.0.2.1") -> dict
         ([record_json(f"a.{ZONE}", "CNAME", f"a.{ZONE}")], "loop"),
         ([record_json(f"a.{ZONE}", "CNAME", f"b.{ZONE}"), record_json(f"b.{ZONE}", "CNAME", f"a.{ZONE}")], "loop"),
         ([record_json(f"a.{ZONE}", "AAAA", "2001:db8::1%eth0")], "address"),
+        ([record_json(f"a.{ZONE}", "CNAME", "192.0.2.1")], "an IP address"),
     ],
 )
 def test_invalid_desired_records_are_rejected(records: list[dict[str, object]], error: str) -> None:
