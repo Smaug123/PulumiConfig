@@ -5,6 +5,7 @@ NixOS modules for a web server, and the tools which provision it and manage its 
 - `PulumiWebServer/Nix` is a flake whose `nixosModules.default` holds the server's services.
   Importing it turns on nginx (serving a website on ports 80 and 443, so a configuration must give it a domain, an ACME email and the site), OpenSSH and Docker; every other service is off until a configuration enables it.
   `nixosConfigurations.example` is a complete server with placeholder values, showing what a server's own configuration has to supply.
+  `checks.<system>.example-vm` boots it in a VM and checks that its sites answer over HTTPS.
 - `provision/provision.py` creates a DigitalOcean droplet and installs a configuration on it with [nixos-anywhere](https://github.com/nix-community/nixos-anywhere).
 - `deploy.sh` deploys a configuration to a running server.
 - `deploy_secrets.py` encrypts a secrets file with age and uploads it to a server.
