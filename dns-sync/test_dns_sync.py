@@ -4,7 +4,8 @@ Property tests for dns_sync's planning, against a model of a Cloudflare zone.
 The model enforces the rules Cloudflare enforces that a plan could break: a CNAME can't share its
 name with any other record, an A, AAAA or CNAME record can't share its name with an NS record (except
 at the zone's apex, where the NS records describe the zone itself), and no two records can be
-identical.
+identical. Cloudflare does accept a record below a delegating NS record, but resolvers never see it,
+so the properties about what answers for a name count the delegation instead.
 """
 
 import dataclasses
@@ -12,7 +13,7 @@ import ipaddress
 from collections.abc import Iterable
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import assume, given, settings, strategies as st
 
 from dns_sync import (
     MARKER,
@@ -30,7 +31,7 @@ from dns_sync import (
 )
 
 ZONE = "z.test"
-NAMES = [ZONE, f"a.{ZONE}", f"b.{ZONE}"]
+NAMES = [ZONE, f"a.{ZONE}", f"b.{ZONE}", f"c.a.{ZONE}"]
 CONTENTS = ["192.0.2.1", "192.0.2.2", "2001:db8::1", f"a.{ZONE}", "v=spf1 -all", "ns1.example.net"]
 COMMENTS = [MARKER, None, "someone else's"]
 
@@ -57,10 +58,10 @@ def apply_change(zone: Zone, change: Create | Update | Delete, new_id: str) -> Z
     zone = dict(zone)
     match change:
         case Create(record=d):
-            zone[new_id] = Existing(new_id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER)
+            zone[new_id] = Existing(new_id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER, f"modified-{new_id}")
         case Update(before=e, after=d):
             assert e.id in zone, "updated a record which doesn't exist"
-            zone[e.id] = Existing(e.id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER)
+            zone[e.id] = Existing(e.id, d.name, d.type, d.content, d.ttl, d.proxied, MARKER, f"modified-{new_id}")
         case Delete(record=e):
             assert e.id in zone, "deleted a record which doesn't exist"
             del zone[e.id]
@@ -87,10 +88,24 @@ def unmanaged(zone: Zone) -> dict[str, Existing]:
     return {i: e for i, e in zone.items() if e.comment != MARKER}
 
 
+def delegates(e: Existing, name: str) -> bool:
+    return e.type == "NS" and e.name != ZONE and (name == e.name or name.endswith(f".{e.name}"))
+
+
 def collides(d: Desired, e: Existing) -> bool:
-    return e.name == d.name and (
-        e.type == d.type or "CNAME" in (e.type, d.type) or (e.type == "NS" and e.name != ZONE)
-    )
+    return delegates(e, d.name) or (e.name == d.name and (e.type == d.type or "CNAME" in (e.type, d.type)))
+
+
+def has_cname_loop(records: Iterable[Desired]) -> bool:
+    targets = {d.name: d.content for d in records if d.type == "CNAME"}
+    for name in targets:
+        seen = set()
+        while name in targets:
+            if name in seen:
+                return True
+            seen.add(name)
+            name = targets[name]
+    return False
 
 
 @st.composite
@@ -101,12 +116,14 @@ def desired_zones(draw: st.DrawFn) -> DesiredZone:
             case "none":
                 pass
             case "cname":
-                records.append(Desired(name, "CNAME", draw(st.sampled_from(NAMES)), 60, False))
+                target = draw(st.sampled_from(NAMES + ["elsewhere.example.net"]))
+                records.append(Desired(name, "CNAME", target, 60, False))
             case "addresses":
                 if draw(st.booleans()):
                     records.append(Desired(name, "A", draw(st.sampled_from(CONTENTS[:2])), 60, False))
                 if draw(st.booleans()):
                     records.append(Desired(name, "AAAA", CONTENTS[2], draw(st.sampled_from([60, 300])), False))
+    assume(not has_cname_loop(records))
     return DesiredZone(ZONE, frozenset(records))
 
 
@@ -124,6 +141,7 @@ def zones(draw: st.DrawFn) -> Zone:
                 ttl=draw(st.sampled_from([1, 60])),
                 proxied=draw(st.booleans()),
                 comment=draw(st.sampled_from(COMMENTS)),
+                modified_on="original",
             )
 
         if draw(st.booleans()):
@@ -249,6 +267,7 @@ def test_equal_records_written_differently_need_no_changes(
                 "ttl": 60,
                 "proxied": False,
                 "comment": MARKER,
+                "modified_on": "2026-12-04T00:00:00Z",
             }
         ),
         parse_existing(
@@ -260,6 +279,7 @@ def test_equal_records_written_differently_need_no_changes(
                 "ttl": 60,
                 "proxied": False,
                 "comment": MARKER,
+                "modified_on": "2026-12-04T00:00:00Z",
             }
         ),
     ]
@@ -287,8 +307,18 @@ def record_json(name: str, type_: str = "A", content: str = "192.0.2.1") -> dict
         ([record_json(f"a.{ZONE}", "CNAME", "")], "isn't a valid DNS name"),
         ([record_json(f"a.{ZONE}", "CNAME", "b c.example.org")], "isn't a valid DNS name"),
         ([record_json(f"a.{ZONE}", "CNAME", "café.example.org")], "isn't a valid DNS name"),
+        ([record_json(f"a.*.{ZONE}")], "isn't a valid DNS name"),
+        ([record_json(f"a.{ZONE}", "CNAME", f"*.{ZONE}")], "isn't a valid DNS name"),
+        ([record_json(f"a.{ZONE}", "CNAME", f"a.{ZONE}")], "loop"),
+        ([record_json(f"a.{ZONE}", "CNAME", f"b.{ZONE}"), record_json(f"b.{ZONE}", "CNAME", f"a.{ZONE}")], "loop"),
+        ([record_json(f"a.{ZONE}", "AAAA", "2001:db8::1%eth0")], "address"),
     ],
 )
 def test_invalid_desired_records_are_rejected(records: list[dict[str, object]], error: str) -> None:
     result = parse_desired(ZONE, records)
     assert isinstance(result, list) and any(error in e for e in result), result
+
+
+def test_a_wildcard_owner_is_accepted() -> None:
+    result = parse_desired(ZONE, [record_json(f"*.{ZONE}"), record_json(f"a.{ZONE}", "CNAME", "elsewhere.example.net")])
+    assert isinstance(result, DesiredZone), result

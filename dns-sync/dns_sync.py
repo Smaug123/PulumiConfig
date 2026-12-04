@@ -11,7 +11,7 @@ comment, and only ever updates or deletes records which carry it. If a record it
 with a record it doesn't own (the same name and type, or a CNAME sharing a name with anything), it
 changes nothing and stops, unless --adopt is given, in which case it takes over a record of the same
 name and type by updating it and adding the comment. Every other clash, including an NS record
-delegating a name it wants, is left for a human.
+delegating a name it wants or one of that name's ancestors, is left for a human.
 
 Guarantees: a dry run makes no changes, to the zone or to the flake. With --apply, the changes are
 made one at a time, so if one fails, the zone is left part-way through the plan; the plan is computed
@@ -64,7 +64,8 @@ class DesiredZone:
 
 @dataclass(frozen=True)
 class Existing:
-    """A record in Cloudflare, of any type, with its name and content in Cloudflare's normal form."""
+    """A record in Cloudflare, of any type, with its name and content in Cloudflare's normal form.
+    `modified_on` changes whenever anything about the record does, including fields not modelled here."""
 
     id: str
     name: str
@@ -73,6 +74,7 @@ class Existing:
     ttl: int
     proxied: bool
     comment: str | None
+    modified_on: str
 
     @property
     def managed(self) -> bool:
@@ -123,10 +125,29 @@ def normalise_name(name: str) -> str:
     return name.lower().removesuffix(".")
 
 
-def is_dns_name(name: str) -> bool:
-    """Whether a normalised name is a DNS name dns-sync will write. Internationalised names must be
-    given in their ASCII (Punycode) form, which is the form Cloudflare returns."""
-    return len(name) <= 253 and all(LABEL.fullmatch(label) for label in name.split("."))
+def is_dns_name(name: str, wildcard: bool = False) -> bool:
+    """Whether a normalised name is a DNS name dns-sync will write; with `wildcard`, its leftmost
+    label may be `*`. Internationalised names must be given in their ASCII (Punycode) form, which is
+    the form Cloudflare returns."""
+    labels = name.split(".")
+    if wildcard and labels[0] == "*":
+        labels = labels[1:]
+    return len(name) <= 253 and all(LABEL.fullmatch(label) for label in labels)
+
+
+def cname_loops(records: Iterable[Desired]) -> list[str]:
+    """The names whose CNAME chain, within `records`, comes back round to a name already on it."""
+    targets = {d.name: d.content for d in records if d.type == "CNAME"}
+    looping = []
+    for start in sorted(targets):
+        seen = []
+        name = start
+        while name in targets and name not in seen:
+            seen.append(name)
+            name = targets[name]
+        if name in seen:
+            looping.append(start)
+    return looping
 
 
 def normalise_content(type_: str, content: str) -> str:
@@ -135,7 +156,10 @@ def normalise_content(type_: str, content: str) -> str:
         case "A":
             return str(ipaddress.IPv4Address(content))
         case "AAAA":
-            return str(ipaddress.IPv6Address(content))
+            address = ipaddress.IPv6Address(content)
+            if address.scope_id is not None:
+                raise ValueError(f"an AAAA record can't hold a scoped address: {content}")
+            return str(address)
         case "CNAME":
             return normalise_name(content)
         case _:
@@ -149,7 +173,7 @@ def parse_desired(zone: str, records: Sequence[dict[str, Any]]) -> DesiredZone |
     for r in records:
         name = normalise_name(r["name"])
         type_ = r["type"]
-        if not is_dns_name(name):
+        if not is_dns_name(name, wildcard=True):
             errors.append(f"{name!r} isn't a valid DNS name in ASCII")
             continue
         if type_ not in DESIRED_TYPES:
@@ -176,6 +200,8 @@ def parse_desired(zone: str, records: Sequence[dict[str, Any]]) -> DesiredZone |
     for d in parsed:
         if d.type == "CNAME" and names.count(d.name) > 1:
             errors.append(f"{d.name}: a CNAME can't share its name with other records")
+    for name in cname_loops(parsed):
+        errors.append(f"{name}: its CNAME chain is a loop")
 
     if errors:
         return errors
@@ -191,17 +217,21 @@ def parse_existing(record: dict[str, Any]) -> Existing:
         ttl=int(record["ttl"]),
         proxied=bool(record.get("proxied", False)),
         comment=record.get("comment"),
+        modified_on=record["modified_on"],
     )
 
 
 def collides(zone: str, wanted: Desired, existing: Existing) -> bool:
     """Whether `existing` would answer queries for `wanted`'s name and type, or Cloudflare would
-    refuse to hold both. An NS record below the apex delegates its name elsewhere, so nothing else
-    can be there; at the apex, NS records describe the zone itself."""
-    return existing.name == wanted.name and (
-        existing.type == wanted.type
-        or "CNAME" in (existing.type, wanted.type)
-        or (existing.type == "NS" and existing.name != zone)
+    refuse to hold both. An NS record below the apex delegates its name and everything under it
+    elsewhere, so resolvers never see records there; at the apex, NS records describe the zone itself."""
+    delegates = (
+        existing.type == "NS"
+        and existing.name != zone
+        and (wanted.name == existing.name or wanted.name.endswith(f".{existing.name}"))
+    )
+    return delegates or (
+        existing.name == wanted.name and (existing.type == wanted.type or "CNAME" in (existing.type, wanted.type))
     )
 
 
@@ -289,7 +319,7 @@ class Cloudflare:
             headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request) as response:
+            with urllib.request.urlopen(request, timeout=30) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"{method} {path} failed: {e.code} {e.read().decode()}") from e
@@ -314,6 +344,7 @@ class Cloudflare:
             page += 1
 
     def _check_unchanged(self, zone_id: str, record: Existing) -> None:
+        # Existing includes modified_on, so this also catches changes to fields dns-sync doesn't model.
         current = parse_existing(self._request("GET", f"/zones/{zone_id}/dns_records/{record.id}")["result"])
         if current != record:
             raise RuntimeError(f"{record.type} {record.name} changed after the plan was made; stopping. Now: {current}")
