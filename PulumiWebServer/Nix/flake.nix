@@ -59,13 +59,13 @@
       };
     };
 
-    # A complete server with placeholder values, showing what a configuration has to supply.
     # The disk layout of a droplet installed by nixos-anywhere. It's separate from the default module
     # because it must not be imported for a droplet installed any other way; see digitalocean/disk.nix.
     nixosModules.digitalocean-disk = {
       imports = [disko.nixosModules.disko ./digitalocean/disk.nix];
     };
 
+    # A complete server with placeholder values, showing what a configuration has to supply.
     nixosConfigurations.example = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
