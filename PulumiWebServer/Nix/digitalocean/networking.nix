@@ -8,6 +8,11 @@
 # outside the kernel's ethN namespace, so a rename can't collide with a name the kernel gave the other
 # interface. The module passes the public name to the container modules as `primaryInterface`.
 # Nothing here uses the VPC, so `private` gets its name but no address.
+#
+# Interfaces are only renamed when they appear, so moving a running droplet onto this module from
+# other interface names (such as nixos-infect's eth0) needs `nixos-rebuild boot` and a reboot, not a
+# switch, which would remove the old interface's addresses and wait for a `public` interface that
+# doesn't exist yet. deploy.sh switches.
 {
   lib,
   config,
@@ -83,6 +88,9 @@ in {
       };
 
     networking = {
+      # Every address is static. useDHCP also covers networkd's catch-all DHCP for unconfigured
+      # interfaces, such as `private`.
+      useDHCP = false;
       dhcpcd.enable = false;
       defaultGateway = {
         address = public.ipv4.gateway;
