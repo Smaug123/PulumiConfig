@@ -1,8 +1,10 @@
 """
 Property tests for dns_sync's planning, against a model of a Cloudflare zone.
 
-The model enforces the two rules Cloudflare enforces that a plan could break: a CNAME can't share
-its name with any other record, and no two records can be identical.
+The model enforces the rules Cloudflare enforces that a plan could break: a CNAME can't share its
+name with any other record, an A, AAAA or CNAME record can't share its name with an NS record (except
+at the zone's apex, where the NS records describe the zone itself), and no two records can be
+identical.
 """
 
 import dataclasses
@@ -29,7 +31,7 @@ from dns_sync import (
 
 ZONE = "z.test"
 NAMES = [ZONE, f"a.{ZONE}", f"b.{ZONE}"]
-CONTENTS = ["192.0.2.1", "192.0.2.2", "2001:db8::1", f"a.{ZONE}", "v=spf1 -all"]
+CONTENTS = ["192.0.2.1", "192.0.2.2", "2001:db8::1", f"a.{ZONE}", "v=spf1 -all", "ns1.example.net"]
 COMMENTS = [MARKER, None, "someone else's"]
 
 
@@ -44,6 +46,8 @@ def zone_errors(zone: Iterable[Existing]) -> list[str]:
         others = [o for o in records if o.id != r.id and o.name == r.name]
         if r.type == "CNAME" and others:
             errors.append(f"CNAME {r.name} shares its name with {len(others)} other record(s)")
+        if r.type == "NS" and r.name != ZONE and any(o.type in ("A", "AAAA", "CNAME") for o in others):
+            errors.append(f"NS {r.name} shares its name with an address or CNAME")
         if any(o.type == r.type and o.content == r.content for o in others):
             errors.append(f"{r.type} {r.name} {r.content} is duplicated")
     return errors
@@ -84,7 +88,9 @@ def unmanaged(zone: Zone) -> dict[str, Existing]:
 
 
 def collides(d: Desired, e: Existing) -> bool:
-    return e.name == d.name and (e.type == d.type or "CNAME" in (e.type, d.type))
+    return e.name == d.name and (
+        e.type == d.type or "CNAME" in (e.type, d.type) or (e.type == "NS" and e.name != ZONE)
+    )
 
 
 @st.composite
@@ -125,7 +131,7 @@ def zones(draw: st.DrawFn) -> Zone:
                 records.append(record("CNAME"))
         else:
             for _ in range(draw(st.integers(0, 4))):
-                candidate = record(draw(st.sampled_from(["A", "AAAA", "TXT", "MX"])))
+                candidate = record(draw(st.sampled_from(["A", "AAAA", "TXT", "MX", "NS"])))
                 if not zone_errors(records + [candidate]):
                     records.append(candidate)
     assert not zone_errors(records)
@@ -274,6 +280,13 @@ def record_json(name: str, type_: str = "A", content: str = "192.0.2.1") -> dict
         ([record_json(f"a.{ZONE}", "TXT", "hello")], "type"),
         ([record_json(f"a.{ZONE}", content="not an address")], "address"),
         ([record_json(f"a.{ZONE}", "AAAA", "192.0.2.1")], "address"),
+        ([record_json(f"café.{ZONE}")], "isn't a valid DNS name"),
+        ([record_json(f"a..{ZONE}")], "isn't a valid DNS name"),
+        ([record_json(f"-a.{ZONE}")], "isn't a valid DNS name"),
+        ([record_json(f"{'a' * 64}.{ZONE}")], "isn't a valid DNS name"),
+        ([record_json(f"a.{ZONE}", "CNAME", "")], "isn't a valid DNS name"),
+        ([record_json(f"a.{ZONE}", "CNAME", "b c.example.org")], "isn't a valid DNS name"),
+        ([record_json(f"a.{ZONE}", "CNAME", "café.example.org")], "isn't a valid DNS name"),
     ],
 )
 def test_invalid_desired_records_are_rejected(records: list[dict[str, object]], error: str) -> None:

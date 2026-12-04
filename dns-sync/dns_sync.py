@@ -10,11 +10,15 @@ The tool owns exactly the records whose Cloudflare comment is MARKER: it creates
 comment, and only ever updates or deletes records which carry it. If a record it wants would clash
 with a record it doesn't own (the same name and type, or a CNAME sharing a name with anything), it
 changes nothing and stops, unless --adopt is given, in which case it takes over a record of the same
-name and type by updating it and adding the comment. Every other clash is left for a human.
+name and type by updating it and adding the comment. Every other clash, including an NS record
+delegating a name it wants, is left for a human.
 
-Guarantees: a dry run makes no changes. With --apply, the changes are made one at a time, so if one
-fails, the zone is left part-way through the plan; the plan is computed afresh from the zone on every
-run, so running again continues from wherever it stopped.
+Guarantees: a dry run makes no changes, to the zone or to the flake. With --apply, the changes are
+made one at a time, so if one fails, the zone is left part-way through the plan; the plan is computed
+afresh from the zone on every run, so running again continues from wherever it stopped. Just before
+updating or deleting a record, dns-sync fetches it again and stops if it has changed since the plan
+was made. Cloudflare's API has no conditional writes, though, so this narrows the window rather than
+closing it: nobody else should edit the zone while dns-sync applies a plan.
 
 The token needs the Zone:Read and DNS:Edit permissions for the zone.
 """
@@ -23,6 +27,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -34,6 +39,9 @@ from typing import Any
 
 MARKER = "managed-by: dns-sync"
 DESIRED_TYPES = ("A", "AAAA", "CNAME")
+# A DNS name in ASCII, as Cloudflare returns names: labels of letters, digits, hyphens and
+# underscores, which neither start nor end with a hyphen.
+LABEL = re.compile(r"[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?")
 
 
 @dataclass(frozen=True, order=True)
@@ -115,6 +123,12 @@ def normalise_name(name: str) -> str:
     return name.lower().removesuffix(".")
 
 
+def is_dns_name(name: str) -> bool:
+    """Whether a normalised name is a DNS name dns-sync will write. Internationalised names must be
+    given in their ASCII (Punycode) form, which is the form Cloudflare returns."""
+    return len(name) <= 253 and all(LABEL.fullmatch(label) for label in name.split("."))
+
+
 def normalise_content(type_: str, content: str) -> str:
     """Raises ValueError if an A or AAAA record's content isn't an address of the right version."""
     match type_:
@@ -135,6 +149,9 @@ def parse_desired(zone: str, records: Sequence[dict[str, Any]]) -> DesiredZone |
     for r in records:
         name = normalise_name(r["name"])
         type_ = r["type"]
+        if not is_dns_name(name):
+            errors.append(f"{name!r} isn't a valid DNS name in ASCII")
+            continue
         if type_ not in DESIRED_TYPES:
             errors.append(f"{name}: can't manage records of type {type_}, only {', '.join(DESIRED_TYPES)}")
             continue
@@ -145,6 +162,9 @@ def parse_desired(zone: str, records: Sequence[dict[str, Any]]) -> DesiredZone |
             content = normalise_content(type_, r["content"])
         except ValueError:
             errors.append(f"{name}: {r['content']!r} isn't an address for a {type_} record")
+            continue
+        if type_ == "CNAME" and not is_dns_name(content):
+            errors.append(f"{name}: the CNAME's target {content!r} isn't a valid DNS name in ASCII")
             continue
         parsed.append(Desired(name, type_, content, int(r["ttl"]), bool(r["proxied"])))
 
@@ -174,10 +194,15 @@ def parse_existing(record: dict[str, Any]) -> Existing:
     )
 
 
-def collides(wanted: Desired, existing: Existing) -> bool:
+def collides(zone: str, wanted: Desired, existing: Existing) -> bool:
     """Whether `existing` would answer queries for `wanted`'s name and type, or Cloudflare would
-    refuse to hold both."""
-    return existing.name == wanted.name and (existing.type == wanted.type or "CNAME" in (existing.type, wanted.type))
+    refuse to hold both. An NS record below the apex delegates its name elsewhere, so nothing else
+    can be there; at the apex, NS records describe the zone itself."""
+    return existing.name == wanted.name and (
+        existing.type == wanted.type
+        or "CNAME" in (existing.type, wanted.type)
+        or (existing.type == "NS" and existing.name != zone)
+    )
 
 
 def as_desired(e: Existing) -> Desired:
@@ -193,7 +218,7 @@ def plan(desired: DesiredZone, actual: Iterable[Existing], adopt: bool) -> Plann
     collisions: list[Collision] = []
     adoptions: dict[Desired, Existing] = {}
     for d in sorted(desired.records):
-        hits = [e for e in unmanaged if collides(d, e)]
+        hits = [e for e in unmanaged if collides(desired.zone, d, e)]
         if adopt and len(hits) == 1 and hits[0].type == d.type and (d.name, d.type) not in managed_keys:
             adoptions[d] = hits[0]
         else:
@@ -240,7 +265,7 @@ def describe(change: Change) -> str:
 def eval_desired(flake: str, configuration: str) -> tuple[str, list[dict[str, Any]]]:
     attribute = f"{flake}#nixosConfigurations.{configuration}.config.services.public-dns"
     result = subprocess.run(
-        ["nix", "eval", "--json", attribute, "--apply", "c: if c.enable then {inherit (c) zone records;} else null"],
+        ["nix", "eval", "--json", "--no-update-lock-file", attribute, "--apply", "c: if c.enable then {inherit (c) zone records;} else null"],
         capture_output=True,
         text=True,
     )
@@ -288,7 +313,14 @@ class Cloudflare:
                 return records
             page += 1
 
+    def _check_unchanged(self, zone_id: str, record: Existing) -> None:
+        current = parse_existing(self._request("GET", f"/zones/{zone_id}/dns_records/{record.id}")["result"])
+        if current != record:
+            raise RuntimeError(f"{record.type} {record.name} changed after the plan was made; stopping. Now: {current}")
+
     def make(self, zone_id: str, change: Change) -> None:
+        # PATCH rather than PUT on updates: PUT replaces the whole record, losing any tags and
+        # type-specific settings, which dns-sync doesn't manage.
         def body(d: Desired) -> dict[str, Any]:
             return {"name": d.name, "type": d.type, "content": d.content, "ttl": d.ttl, "proxied": d.proxied, "comment": MARKER}
 
@@ -296,8 +328,10 @@ class Cloudflare:
             case Create(record=d):
                 self._request("POST", f"/zones/{zone_id}/dns_records", body(d))
             case Update(before=e, after=d):
-                self._request("PUT", f"/zones/{zone_id}/dns_records/{e.id}", body(d))
+                self._check_unchanged(zone_id, e)
+                self._request("PATCH", f"/zones/{zone_id}/dns_records/{e.id}", body(d))
             case Delete(record=e):
+                self._check_unchanged(zone_id, e)
                 self._request("DELETE", f"/zones/{zone_id}/dns_records/{e.id}")
 
 
