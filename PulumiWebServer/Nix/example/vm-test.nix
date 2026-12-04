@@ -3,20 +3,45 @@
 # digitalocean-networking module from example/droplet.json, so the test also checks that module.
 #
 # Certificates can't be issued without the internet, so nginx serves the self-signed ones which the
-# ACME module creates while it waits for real ones. The secrets are secrets.json's placeholders,
-# encrypted to a key generated at build time.
+# ACME module creates while it waits for real ones. The secrets have exactly secrets.json's keys,
+# with made-up values, encrypted to a key generated at build time.
 {
   pkgs,
   modules,
 }: let
-  droplet = pkgs.lib.importJSON ./droplet.json;
+  lib = pkgs.lib;
+  droplet = lib.importJSON ./droplet.json;
   serverIPv4 = droplet.public.ipv4.address;
   serverIPv6 = droplet.public.ipv6.address;
+
+  # secrets.json's values are all "...", which some services refuse, so each key gets a value of a
+  # form most services accept, and the rest get values of the form they need.
+  template = lib.importJSON ../secrets.json;
+  madeUp = service: key:
+    if lib.hasSuffix "email" key
+    then "${service}@example.com"
+    else "${service}-${lib.replaceStrings ["_"] ["-"] key}-placeholder";
+  overrides = {
+    robocop.github_app_id = "1";
+    robocop.target_github_user_id = "1";
+    # Miniflux reads this as an environment file.
+    miniflux.admin_password = "ADMIN_USERNAME=admin\nADMIN_PASSWORD=miniflux-placeholder\n";
+  };
+  # An override for a key which secrets.json lacks would hide that it's missing.
+  unknownOverrides = lib.concatLists (lib.mapAttrsToList (service: keys:
+    map (key: "${service}.${key}") (lib.filter (key: !(template ? ${service}.${key})) (lib.attrNames keys)))
+  overrides);
+  testSecrets = assert lib.assertMsg (unknownOverrides == []) "overrides for keys which secrets.json lacks: ${toString unknownOverrides}";
+    lib.mapAttrs (service: keys:
+      if service == "_ownership"
+      then keys
+      else lib.mapAttrs (key: _: overrides.${service}.${key} or (madeUp service key)) keys)
+    template;
 
   secrets = pkgs.runCommand "example-secrets" {nativeBuildInputs = [pkgs.age];} ''
     mkdir $out
     age-keygen -o $out/age-key.txt
-    age -r "$(age-keygen -y $out/age-key.txt)" -o $out/secrets.json.age ${../secrets.json}
+    age -r "$(age-keygen -y $out/age-key.txt)" -o $out/secrets.json.age ${pkgs.writeText "secrets.json" (builtins.toJSON testSecrets)}
   '';
 in
   pkgs.testers.runNixOSTest ({nodes, ...}: let
@@ -125,11 +150,23 @@ in
                   + f"--resolve '{site}:443:${serverIPv4}' https://{site}/ || true"
               ))
 
+          # The containers' journals don't reach the console, so print the failed units' logs, from
+          # the host and from every container.
+          def print_failures(machine_flag: str) -> None:
+              print(server.execute(
+                  f"for u in $(systemctl {machine_flag} --failed --plain --no-legend | cut -d' ' -f1); do "
+                  + f"echo \"== {machine_flag} $u\"; journalctl {machine_flag} -u \"$u\" -n 40 --no-pager; done"
+              )[1])
+
           pending = set(sites)
           deadline = time.monotonic() + 300
           while pending and time.monotonic() < deadline:
               pending = {site for site in pending if not 200 <= status(site) < 500}
               time.sleep(5)
+          if pending:
+              print_failures("")
+              for c in containers:
+                  print_failures(f"-M {c}")
           assert not pending, f"sites without a working backend: { {site: status(site) for site in sorted(pending)} }"
     '';
   })
