@@ -23,6 +23,12 @@
             type = "filesystem";
             format = "ext4";
             mountpoint = "/";
+            # disko waits for udev to settle after creating each partition, but the kernel can
+            # announce a new partition after that, so the partition's symlink may not exist yet when
+            # mkfs runs. Wait for the device itself; disko defines $device before this hook.
+            preCreateHook = ''
+              udevadm wait --timeout 120 "$device"
+            '';
           };
         };
       };
