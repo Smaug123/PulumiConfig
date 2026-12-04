@@ -75,14 +75,12 @@
       ];
     };
 
-    # Running the example server in a VM needs KVM to finish in reasonable time. aarch64-linux is
-    # here for running the test, slowly, on an Apple Silicon Mac's Linux builder, which has no KVM.
-    checks = nixpkgs.lib.genAttrs ["x86_64-linux" "aarch64-linux"] (system: {
-      example-vm = import ./example/vm-test.nix {
-        pkgs = nixpkgs.legacyPackages.${system};
-        modules = [self.nixosModules.default ./example/configuration.nix];
-      };
-    });
+    # Runs the example server in a VM. It needs KVM: under software emulation the containers take
+    # longer to start than systemd allows them.
+    checks.x86_64-linux.example-vm = import ./example/vm-test.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      modules = [self.nixosModules.default ./example/configuration.nix];
+    };
     nix.registry.nixpkgs.flake = nixpkgs;
   };
 }

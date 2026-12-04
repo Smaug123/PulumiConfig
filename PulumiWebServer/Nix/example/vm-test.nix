@@ -56,26 +56,38 @@ in
       "${cfg.services.onatrain-container.subdomain}.${domain}"
     ];
     sites = builtins.filter (name: !(builtins.elem name notSites)) (builtins.attrNames cfg.services.nginx.virtualHosts);
+    # A site which passes requests to a backend, as opposed to serving files or redirecting.
+    proxies = name:
+      lib.any (location: location.proxyPass != null || lib.hasInfix "grpc_pass" location.extraConfig)
+      (lib.attrValues cfg.services.nginx.virtualHosts.${name}.locations);
+    proxiedSites = builtins.filter proxies sites;
   in {
     name = "example-server";
 
-    nodes.server = {
-      config,
-      lib,
-      ...
-    }: {
+    nodes.server = {lib, ...}: {
       imports = modules;
 
       virtualisation.memorySize = 6144;
       virtualisation.cores = 4;
       virtualisation.diskSize = 8192;
 
-      # One NIC, on the test network, which stands in for the droplet's public interface. The test
-      # driver chooses its MAC from the VLAN and the node's number.
-      virtualisation.interfaces.public.vlan = 1;
-      services.digitalocean-networking.droplet.public.mac = lib.mkForce (
-        "52:54:00:12:01:" + lib.fixedWidthString 2 "0" (lib.toLower (lib.toHexString config.virtualisation.test.nodeNumber))
-      );
+      # One NIC, on the test network, with the droplet's public MAC, standing in for its public
+      # interface. It's attached with QEMU's own flags rather than through virtualisation.vlans or
+      # virtualisation.interfaces, because the test driver would then name it itself, and the
+      # digitalocean-networking module's renaming would go untested. The test driver connects VLAN
+      # 1's switch to $QEMU_VDE_SOCKET_1.
+      virtualisation.vlans = lib.mkForce [];
+      virtualisation.qemu.options = [
+        "-device virtio-net-pci,netdev=public,mac=${droplet.public.mac}"
+        ''-netdev vde,id=public,sock="$QEMU_VDE_SOCKET_1"''
+      ];
+
+      # Records whether nginx got a response from a backend, which the test can't see from outside:
+      # nginx's own error pages have no upstream status.
+      services.nginx.appendHttpConfig = ''
+        log_format probe '$host $status $upstream_status';
+        access_log /var/log/nginx/probe.log probe;
+      '';
 
       environment.etc."age-key.txt" = {
         source = "${secrets}/age-key.txt";
@@ -110,6 +122,7 @@ in
       import json
 
       sites = json.loads('${builtins.toJSON sites}')
+      proxied_sites = set(json.loads('${builtins.toJSON proxiedSites}'))
       containers = json.loads('${builtins.toJSON containers}')
 
       start_all()
@@ -137,18 +150,29 @@ in
                   timeout=120,
               )
 
-      # A site whose backend is down answers 502 or 504; an error from the backend itself, such as a
-      # 401 or a redirect to sign in, still shows the backend is up. All sites are polled together,
-      # so that a failure reports every site which isn't answering.
+      # A site which passes requests to a backend must get a response from it: any status below 500
+      # will do, since a 401 or a redirect to sign in still shows the backend is up, but nginx must
+      # have an upstream status, so that its own error pages don't count. A site which serves files
+      # or redirects must answer with a 2xx or 3xx. All sites are polled together, so that a failure
+      # reports every site which isn't answering.
       with subtest("every site's backend answers"):
           import time
 
-          def status(site: str) -> int:
+          def probe(site: str) -> str:
               # curl prints 000 when it gets no HTTP response at all.
-              return int(client.succeed(
-                  "curl --silent --insecure --output /dev/null --write-out '%{http_code}' "
-                  + f"--resolve '{site}:443:${serverIPv4}' https://{site}/ || true"
+              status = int(client.succeed(
+                  "curl --silent --insecure --max-time 10 --output /dev/null --write-out '%{http_code}' "
+                  + f"--resolve '{site}:443:${serverIPv4}' https://{site}/ || true",
+                  timeout=30,
               ))
+              if site in proxied_sites:
+                  upstream = server.succeed(
+                      f"awk -v h={site} '$1 == h {{ last = $3 }} END {{ print last }}' /var/log/nginx/probe.log",
+                      timeout=30,
+                  ).strip()
+                  ok = status < 500 and upstream not in ("", "-")
+                  return "ok" if ok else f"status {status}, upstream status {upstream or 'none'}"
+              return "ok" if 200 <= status < 400 else f"status {status}"
 
           # The containers' journals don't reach the console, so print the logs of units which have
           # failed or haven't finished starting, from the host and from every container.
@@ -159,15 +183,17 @@ in
                   + f"echo \"== {machine_flag} $u\"; journalctl {machine_flag} -u \"$u\" -n 40 --no-pager; done"
               )[1])
 
-          pending = set(sites)
+          failures = {site: "not probed" for site in sites}
           deadline = time.monotonic() + 300
-          while pending and time.monotonic() < deadline:
-              pending = {site for site in pending if not 200 <= status(site) < 500}
-              time.sleep(5)
-          if pending:
+          while failures and time.monotonic() < deadline:
+              results = {site: probe(site) for site in failures}
+              failures = {site: result for site, result in results.items() if result != "ok"}
+              if failures:
+                  time.sleep(5)
+          if failures:
               print_failures("")
               for c in containers:
                   print_failures(f"-M {c}")
-          assert not pending, f"sites without a working backend: { {site: status(site) for site in sorted(pending)} }"
+          assert not failures, f"sites without a working backend: {failures}"
     '';
   })
