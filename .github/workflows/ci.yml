@@ -56,6 +56,19 @@ jobs:
       - name: Evaluate the example server
         run: nix eval --raw ./PulumiWebServer/Nix#nixosConfigurations.example.config.system.build.toplevel.drvPath
 
+  nix-vm-test:
+    name: Run the example NixOS configuration in a VM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # The installer gives Nix the runner's KVM by default, which the test's VMs need.
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
+      - name: Enable Nix cache
+        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
+      - name: Run the example server in a VM
+        run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.example-vm
+
   python:
     name: Test the Python tools
     runs-on: ubuntu-latest
@@ -71,7 +84,7 @@ jobs:
         run: nix develop .#ci --command pytest dns-sync provision
 
   all-required-checks-complete:
-    needs: [check-nix-format, shellcheck, linkcheck, nix-eval, python]
+    needs: [check-nix-format, shellcheck, linkcheck, nix-eval, nix-vm-test, python]
     # Without always(), this job is skipped when a dependency fails, and GitHub counts a skipped
     # required check as passing. The action fails unless every dependency succeeded.
     if: ${{ always() }}
