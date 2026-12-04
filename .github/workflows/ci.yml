@@ -1,4 +1,4 @@
-name: .NET
+name: CI
 
 on:
   push:
@@ -6,46 +6,7 @@ on:
   pull_request:
     branches: [ main ]
 
-env:
-  DOTNET_NOLOGO: true
-  DOTNET_CLI_TELEMETRY_OPTOUT: true
-  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
-
 jobs:
-  build:
-    strategy:
-      matrix:
-        config:
-          - Release
-          - Debug
-
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v6
-    - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-    - name: Enable Nix cache
-      uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
-    - name: Restore dependencies
-      run: nix develop --command dotnet restore
-    - name: Build
-      run: nix develop --command dotnet build --no-restore --configuration ${{matrix.config}}
-    - name: Test
-      run: nix develop --command dotnet test --no-build --verbosity normal --configuration ${{matrix.config}}
-
-  check-dotnet-format:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
-      - name: Run Fantomas
-        run: nix run .#fantomas -- -r --check .
-
   check-nix-format:
     runs-on: ubuntu-latest
     steps:
@@ -110,7 +71,7 @@ jobs:
         run: nix develop .#ci --command pytest dns-sync provision
 
   all-required-checks-complete:
-    needs: [check-dotnet-format, check-nix-format, build, shellcheck, linkcheck, nix-eval, python]
+    needs: [check-nix-format, shellcheck, linkcheck, nix-eval, python]
     # Without always(), this job is skipped when a dependency fails, and GitHub counts a skipped
     # required check as passing. The action fails unless every dependency succeeded.
     if: ${{ always() }}

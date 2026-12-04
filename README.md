@@ -1,16 +1,17 @@
-# Personal Pulumi configuration
+# Personal server configuration
+
+NixOS modules for a web server, and the tools which provision it and manage its DNS.
+
+- `PulumiWebServer/Nix` is a flake whose `nixosModules.default` holds the server's services.
+  Importing it turns on nginx (serving a website on ports 80 and 443, so a configuration must give it a domain, an ACME email and the site), OpenSSH and Docker; every other service is off until a configuration enables it.
+  `nixosConfigurations.example` is a complete server with placeholder values, showing what a server's own configuration has to supply.
+- `provision/provision.py` creates a DigitalOcean droplet and installs a configuration on it with [nixos-anywhere](https://github.com/nix-community/nixos-anywhere).
+- `deploy.sh` deploys a configuration to a running server.
+- `deploy_secrets.py` encrypts a secrets file with age and uploads it to a server.
+- `dns-sync/dns_sync.py` makes the Cloudflare records it manages match those which the configuration's `services.public-dns` declares.
+  It leaves other records alone, and stops if one conflicts with a declared record, unless told to adopt it.
 
 ## Development tips
 
-There are pull request checks on this repo, enforcing [Fantomas](https://github.com/fsprojects/fantomas/)-compliant formatting on the F# code.
-After checking out the repo, you may wish to add a pre-push hook to ensure locally that formatting is complete, rather than having to wait for the CI checks to tell you that you haven't formatted your code.
-Consider performing the following command to set this up in the repo:
-```bash
-git config core.hooksPath hooks/
-```
-Before your first push (but only once), you will need to install the [.NET local tools](https://docs.microsoft.com/en-us/dotnet/core/tools/local-tools-how-to-use) which form part of the pre-push hook:
-```bash
-dotnet tool restore
-```
-
-You can format the Nix code with [Alejandra](https://github.com/kamadorueda/alejandra); simply `nix develop` and `alejandra .`.
+`nix develop` gives a shell with the tools above.
+You can format the Nix code with [Alejandra](https://github.com/kamadorueda/alejandra): `alejandra .` in that shell.
