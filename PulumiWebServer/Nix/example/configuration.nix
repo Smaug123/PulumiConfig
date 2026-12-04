@@ -66,6 +66,14 @@ in {
 
   services.json-secrets.enable = true;
 
+  services.public-dns.enable = true;
+  services.public-dns.zone = userConfig.domain;
+  services.public-dns.ipv4 = "192.0.2.1";
+  services.public-dns.ipv6 = "2001:db8::1";
+  # Syncthing's clients connect to its ports directly, so it has a name but no virtual host.
+  services.public-dns.extraNames = ["syncthing.${userConfig.domain}"];
+  services.public-dns.cnames."www.${userConfig.domain}" = userConfig.domain;
+
   system.stateVersion = "23.05";
   networking.hostName = userConfig.name;
   users.users.root.openssh.authorizedKeys.keys = sshKeys;

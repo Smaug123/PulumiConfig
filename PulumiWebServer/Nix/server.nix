@@ -17,6 +17,7 @@
     ./puregym/puregym-container.nix
     ./robocop/robocop-container.nix
     ./onatrain/onatrain-container.nix
+    ./public-dns/public-dns.nix
     ./secrets/secrets.nix
   ];
 
