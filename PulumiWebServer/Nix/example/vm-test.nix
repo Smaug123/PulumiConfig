@@ -13,6 +13,14 @@
   droplet = lib.importJSON ./droplet.json;
   serverIPv4 = droplet.public.ipv4.address;
   serverIPv6 = droplet.public.ipv6.address;
+  # Every address the droplet description gives the public interface, as `ip` prints it.
+  expectedAddresses = let
+    p = droplet.public;
+    cidr = a: "${a.address}/${toString a.prefixLength}";
+  in
+    ["inet ${cidr p.ipv4}"]
+    ++ lib.optional (p.anchorIPv4 != null) "inet ${cidr p.anchorIPv4}"
+    ++ lib.optional (p.ipv6 != null) "inet6 ${cidr p.ipv6}";
 
   # secrets.json's values are all "...", which some services refuse, so each key gets a value of a
   # form most services accept, and the rest get values of the form they need.
@@ -45,7 +53,8 @@ in
     domain = cfg.services.nginx-config.domain;
     containers = builtins.attrNames cfg.containers;
     s = cfg.services;
-    onDomain = subdomain: "${subdomain}.${domain}";
+    # A service's site, from its own subdomain and domain settings, as the service builds it.
+    siteOf = service: "${service.subdomain}.${service.domain}";
     virtualHosts = builtins.attrNames s.nginx.virtualHosts;
 
     # The sites which the example's services should serve, taken from the services' own settings
@@ -53,18 +62,19 @@ in
     # the test rather than dropping out of it. Whether each is proxied comes from here too, for the
     # same reason: a service whose site stopped passing requests to it would otherwise count as a
     # site serving files.
-    expectedFileSites = [domain (onDomain s.nginx-config.webrootSubdomain) (onDomain s.apps-config.subdomain)];
-    expectedProxiedSites = map onDomain [
-      s.radicale-container.subdomain
-      s.gitea-container.subdomain
-      s.miniflux-container.subdomain
-      s.woodpecker-config.subdomain
-      s.woodpecker-config.agent-subdomain
-      s.grafana-container.subdomain
-      s.puregym-container.subdomain
-      s.robocop-container.subdomain
-      s.onatrain-container.subdomain
-    ];
+    expectedFileSites = [domain webroot (siteOf s.apps-config)];
+    expectedProxiedSites =
+      map siteOf [
+        s.radicale-container
+        s.gitea-container
+        s.miniflux-container
+        s.woodpecker-config
+        s.grafana-container
+        s.puregym-container
+        s.robocop-container
+        s.onatrain-container
+      ]
+      ++ ["${s.woodpecker-config.agent-subdomain}.${s.woodpecker-config.domain}"];
     missingSites = builtins.filter (site: !(builtins.elem site virtualHosts)) (expectedFileSites ++ expectedProxiedSites);
 
     # The containers which the example's services should run, likewise not taken from the
@@ -77,10 +87,10 @@ in
     # onatrain's server fetches the list of stations from National Rail before it listens, and exits
     # if it can't, which it can't without the internet. Its site must still be answered by its own
     # virtual host, which must try to reach it, but the attempt is expected to fail.
-    offlineSites = [(onDomain s.onatrain-container.subdomain)];
+    offlineSites = [(siteOf s.onatrain-container)];
     # Every site must be one of the expected ones, so that the test says what each should do.
     unexpectedSites = builtins.filter (site: !(builtins.elem site (expectedFileSites ++ expectedProxiedSites))) sites;
-    webroot = onDomain s.nginx-config.webrootSubdomain;
+    webroot = "${s.nginx-config.webrootSubdomain}.${domain}";
   in {
     name = "example-server";
 
@@ -170,8 +180,9 @@ in
 
       with subtest("the public interface gets the droplet's addresses"):
           server.wait_for_unit("network-addresses-public.service")
-          server.succeed("ip -4 addr show dev public | grep -F 'inet ${serverIPv4}/'")
-          server.succeed("ip -6 addr show dev public | grep -F 'inet6 ${serverIPv6}/'")
+          addresses = server.succeed("ip -o addr show dev public")
+          for expected in json.loads('${builtins.toJSON expectedAddresses}'):
+              assert f" {expected} " in addresses, f"public lacks {expected}:\n{addresses}"
 
       server.wait_for_unit("nginx.service")
       client.wait_for_unit("network-addresses-eth1.service")
