@@ -90,18 +90,21 @@ in {
     systemd.services.postgresql.after = ["container-network-miniflux.service"];
     systemd.services.postgresql.wants = ["container-network-miniflux.service"];
 
-    # Set miniflux password after PostgreSQL starts
+    # Set miniflux's password once PostgreSQL has created its role. The role comes from ensureUsers,
+    # which postgresql-setup.service applies after postgresql.service starts, and postgresql.target
+    # is reached only after both.
     systemd.services.miniflux-db-password = {
       description = "Set miniflux PostgreSQL password";
-      after = ["postgresql.service"];
-      requires = ["postgresql.service"];
+      after = ["postgresql.target"];
+      requires = ["postgresql.target"];
       wantedBy = ["multi-user.target"];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
       };
+      # Without ON_ERROR_STOP, psql exits 0 even when the ALTER USER fails.
       script = ''
-                ${pkgs.sudo}/bin/sudo -u postgres ${pkgs.postgresql}/bin/psql <<'EOF'
+                ${pkgs.sudo}/bin/sudo -u postgres ${pkgs.postgresql}/bin/psql -v ON_ERROR_STOP=1 <<'EOF'
         \set password `cat /run/secrets/miniflux_db_password`
         ALTER USER miniflux WITH PASSWORD :'password';
         EOF
