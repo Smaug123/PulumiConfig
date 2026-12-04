@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from hypothesis import given, strategies as st
 
-from provision import Droplet, droplet_json, parse_metadata
+from provision import Droplet, droplet_json, droplet_mismatches, existing_droplet, extra_file_path, parse_metadata, public_ipv4
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -142,6 +142,7 @@ EXAMPLE = {
         ({"interfaces": {"public": EXAMPLE["interfaces"]["public"] * 2}}, "one public interface"),
         ({"interfaces": {**EXAMPLE["interfaces"], "private": [EXAMPLE["interfaces"]["public"][0]] * 2}}, "at most one private"),
         (edited(EXAMPLE, "public", "ipv4", "netmask", "255.0.255.0"), "netmask"),
+        (edited(EXAMPLE, "public", "ipv4", "netmask", "0.0.0.255"), "netmask"),
         (edited(EXAMPLE, "public", "ipv4", "ip_address", "not an address"), "address"),
         (edited(EXAMPLE, "public", "ipv6", "ip_address", "192.0.2.10"), "address"),
         (edited(EXAMPLE, "public", "ipv4", "gateway", "2001:db8::1"), "address"),
@@ -162,3 +163,58 @@ def test_the_example_configurations_droplet_is_what_this_writes_for_the_example_
     metadata = json.loads((Path(__file__).parent / "example-metadata.json").read_text())
     example = json.loads((REPO / "PulumiWebServer/Nix/example/droplet.json").read_text())
     assert droplet_json(parsed(metadata)) == example
+
+
+def test_the_public_address_is_read_from_doctls_output() -> None:
+    droplet = {
+        "id": 1,
+        "networks": {
+            "v4": [
+                {"ip_address": "10.110.0.2", "type": "private"},
+                {"ip_address": "192.0.2.10", "type": "public"},
+            ],
+            "v6": [{"ip_address": "2001:db8::10", "type": "public"}],
+        },
+    }
+    assert public_ipv4([droplet]) == "192.0.2.10"
+    assert isinstance(public_ipv4([droplet, droplet]), list)
+    assert isinstance(public_ipv4([{"networks": {"v4": []}}]), list)
+    assert isinstance(public_ipv4({}), list)
+
+
+@given(metadatas())
+def test_a_droplet_matches_its_own_description(case: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    droplet = parsed(case[0])
+    assert droplet_mismatches(droplet_json(droplet), droplet) == []
+
+
+@given(metadatas(), macs())
+def test_a_droplet_with_another_mac_address_does_not_match(case: tuple[dict[str, Any], dict[str, Any]], mac: str) -> None:
+    metadata, _ = case
+    droplet = parsed(metadata)
+    other = json.loads(json.dumps(metadata))
+    other["interfaces"]["public"][0]["mac"] = mac
+    if mac.lower() != droplet.public.mac:
+        mismatches = droplet_mismatches(droplet_json(droplet), parsed(other))
+        assert any("public.mac" in m for m in mismatches), mismatches
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [("/etc/age-key.txt", "etc/age-key.txt"), ("/var/lib/secrets/secrets.json.age", "var/lib/secrets/secrets.json.age")],
+)
+def test_a_configured_path_becomes_a_path_under_the_new_root(path: str, expected: str) -> None:
+    assert extra_file_path(path) == Path(expected)
+
+
+@pytest.mark.parametrize("path", ["etc/age-key.txt", "/etc/../root/key", "/", ""])
+def test_a_configured_path_must_be_an_absolute_file_path(path: str) -> None:
+    with pytest.raises(ValueError):
+        extra_file_path(path)
+
+
+def test_an_existing_droplet_of_the_same_name_is_found() -> None:
+    droplets = [{"id": 1, "name": "server"}, {"id": 2, "name": "rehearsal"}]
+    assert existing_droplet(droplets, "rehearsal") == 2
+    assert existing_droplet(droplets, "other") is None
+    assert existing_droplet([], "rehearsal") is None

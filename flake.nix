@@ -59,6 +59,8 @@
             buildInputs =
               [
                 pkgs.pulumi-bin
+                pkgs.doctl
+                pkgs.nixos-anywhere
                 pkgs.apacheHttpd
                 pkgs.age
                 pkgs.ssh-to-age
