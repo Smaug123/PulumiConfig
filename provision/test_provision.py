@@ -142,6 +142,7 @@ EXAMPLE = {
         ({"interfaces": {"public": EXAMPLE["interfaces"]["public"] * 2}}, "one public interface"),
         ({"interfaces": {**EXAMPLE["interfaces"], "private": [EXAMPLE["interfaces"]["public"][0]] * 2}}, "at most one private"),
         (edited(EXAMPLE, "public", "ipv4", "netmask", "255.0.255.0"), "netmask"),
+        (edited(EXAMPLE, "public", "ipv4", "netmask", "0.0.0.255"), "netmask"),
         (edited(EXAMPLE, "public", "ipv4", "ip_address", "not an address"), "address"),
         (edited(EXAMPLE, "public", "ipv6", "ip_address", "192.0.2.10"), "address"),
         (edited(EXAMPLE, "public", "ipv4", "gateway", "2001:db8::1"), "address"),

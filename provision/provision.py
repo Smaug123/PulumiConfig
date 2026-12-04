@@ -111,6 +111,9 @@ def parse_address(where: str, version: int, raw: dict[str, Any]) -> Address | li
         return [f"{where}: invalid netmask: {e}"]
     except ValueError as e:
         return [f"{where}: invalid IPv{version} address: {e}"]
+    # IPv4Interface also accepts a host mask such as 0.0.0.255, meaning /24.
+    if version == 4 and interface.netmask != ipaddress.IPv4Address(raw["netmask"]):
+        return [f"{where}: invalid netmask {raw['netmask']!r}"]
     return Address(str(interface.ip), interface.network.prefixlen, str(gateway))
 
 
@@ -234,16 +237,19 @@ def extra_file_path(path: str) -> Path:
 # Everything below performs effects.
 
 
-def run(argv: list[str]) -> str:
-    result = subprocess.run(argv, capture_output=True, text=True)
+def run(argv: list[str], timeout: int | None = None) -> str:
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{argv[0]} took more than {timeout} seconds")
     if result.returncode != 0:
         raise RuntimeError(f"{argv[0]} failed:\n{result.stderr}")
     return result.stdout
 
 
 def fetch_metadata(host: str, ssh_options: list[str]) -> dict[str, Any]:
-    command = ["ssh", *ssh_options, "-o", "BatchMode=yes", host, f"curl -fsS {METADATA_URL}"]
-    metadata: dict[str, Any] = json.loads(run(command))
+    command = ["ssh", *ssh_options, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, f"curl -fsS --max-time 30 {METADATA_URL}"]
+    metadata: dict[str, Any] = json.loads(run(command, timeout=60))
     return metadata
 
 
@@ -304,15 +310,31 @@ def create(args: argparse.Namespace) -> int:
     try:
         wait_for_ssh(host, ssh_options)
         print(f"Recorded the droplet's host key in {known_hosts}")
-        return describe(host, ssh_options, args.output)
-    except RuntimeError:
-        print(
-            f"The droplet {args.name} exists, and is billed, but describing it failed. Retry with\n"
-            f"  provision.py metadata {host} {args.output} --known-hosts {known_hosts}\n"
-            f"or delete it with `doctl compute droplet delete {args.name}`.",
-            file=sys.stderr,
-        )
-        raise
+        if describe(host, ssh_options, args.output) == 0:
+            return 0
+    except Exception as e:
+        print(e, file=sys.stderr)
+    [droplet_id] = [d["id"] for d in droplets]
+    print(
+        f"The droplet {args.name} (ID {droplet_id}) exists, and is billed, but describing it failed. Retry with\n"
+        f"  provision.py metadata {host} {args.output} --known-hosts {known_hosts}\n"
+        f"or delete it with `doctl compute droplet delete {droplet_id}`.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+# What `install` needs from the configuration, evaluated together.
+INSTALL_VALUES = """c: let
+  networking = c.services.digitalocean-networking;
+  secrets = c.services.json-secrets;
+in {
+  droplet = if networking.enable then networking.droplet else null;
+  ageKeyFile = toString secrets.ageKeyFile;
+  encryptedSecretsFile = toString secrets.encryptedSecretsFile;
+  toplevel = c.system.build.toplevel.drvPath;
+  disko = c.system.build.diskoScript.drvPath;
+}"""
 
 
 def realise(build_host: str, drv: str) -> str:
@@ -321,16 +343,21 @@ def realise(build_host: str, drv: str) -> str:
 
 
 def install(args: argparse.Namespace) -> int:
-    configuration = f"{args.flake}#nixosConfigurations.{json.dumps(args.configuration)}.config"
-    networking = f"{configuration}.services.digitalocean-networking"
-    if json.loads(run(["nix", "eval", "--json", f"{networking}.enable"])) is not True:
+    # One evaluation, so that what's checked and what's installed come from the same snapshot of the
+    # flake, even if its checkout changes meanwhile.
+    evaluated = json.loads(
+        run(
+            [
+                "nix", "eval", "--json", f"{args.flake}#nixosConfigurations.{json.dumps(args.configuration)}.config",
+                "--apply", INSTALL_VALUES,
+            ]
+        )
+    )
+    if evaluated["droplet"] is None:
         print(f"{args.configuration} doesn't enable digitalocean-networking, so it wouldn't be reachable; not installing.", file=sys.stderr)
         return 1
-    expected = json.loads(run(["nix", "eval", "--json", f"{networking}.droplet"]))
-    key_path, secrets_path = (
-        extra_file_path(run(["nix", "eval", "--raw", f"{configuration}.services.json-secrets.{option}", "--apply", "toString"]))
-        for option in ("ageKeyFile", "encryptedSecretsFile")
-    )
+    expected = evaluated["droplet"]
+    key_path, secrets_path = extra_file_path(evaluated["ageKeyFile"]), extra_file_path(evaluated["encryptedSecretsFile"])
 
     ssh_options = ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={args.known_hosts}"]
     droplet = parse_metadata(fetch_metadata(args.host, ssh_options))
@@ -343,7 +370,7 @@ def install(args: argparse.Namespace) -> int:
         return 1
 
     # Build on the builder rather than dispatching to it from here, for the reason deploy.sh gives.
-    drvs = [run(["nix", "eval", "--raw", f"{configuration}.system.build.{part}.drvPath"]) for part in ("toplevel", "diskoScript")]
+    drvs = [evaluated["toplevel"], evaluated["disko"]]
     builder = f"ssh-ng://{args.build_host}"
     run(["nix", "copy", "--derivation", "--to", builder, *drvs])
     toplevel, disko = (realise(args.build_host, drv) for drv in drvs)
@@ -363,8 +390,7 @@ def install(args: argparse.Namespace) -> int:
         result = subprocess.run(["nixos-anywhere", "--store-paths", disko, toplevel, "--extra-files", extra, args.host])
     if result.returncode != 0:
         return result.returncode
-    ip = args.host.split("@")[-1]
-    print(f"Installed. The droplet's host key has changed; forget the old one with: ssh-keygen -R {ip}")
+    print(f"Installed. {args.known_hosts} holds the droplet's Ubuntu host key, which no longer applies.")
     return 0
 
 
