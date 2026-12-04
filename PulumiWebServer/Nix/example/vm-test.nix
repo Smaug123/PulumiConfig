@@ -44,21 +44,15 @@ in
     cfg = nodes.server;
     domain = cfg.services.nginx-config.domain;
     containers = builtins.attrNames cfg.containers;
-    notSites = [
-      # localhost serves nginx's status page to Prometheus, and isn't a site.
-      "localhost"
-      # onatrain's server fetches the list of stations from National Rail before it listens, and
-      # exits if it can't, which it can't without the internet.
-      "${cfg.services.onatrain-container.subdomain}.${domain}"
-    ];
-    sites = builtins.filter (name: !(builtins.elem name notSites)) (builtins.attrNames cfg.services.nginx.virtualHosts);
-    # The sites which the example's services should serve, taken from the services' own settings
-    # rather than from nginx's virtual hosts, so that a service which stops declaring its site fails
-    # the test rather than dropping out of it.
-    # Whether each is proxied comes from here too, for the same reason: a service whose site stopped
-    # passing requests to it would otherwise count as a site serving files.
     s = cfg.services;
     onDomain = subdomain: "${subdomain}.${domain}";
+    virtualHosts = builtins.attrNames s.nginx.virtualHosts;
+
+    # The sites which the example's services should serve, taken from the services' own settings
+    # rather than from nginx's virtual hosts, so that a service which stops declaring its site fails
+    # the test rather than dropping out of it. Whether each is proxied comes from here too, for the
+    # same reason: a service whose site stopped passing requests to it would otherwise count as a
+    # site serving files.
     expectedFileSites = [domain (onDomain s.nginx-config.webrootSubdomain) (onDomain s.apps-config.subdomain)];
     expectedProxiedSites = map onDomain [
       s.radicale-container.subdomain
@@ -69,13 +63,24 @@ in
       s.grafana-container.subdomain
       s.puregym-container.subdomain
       s.robocop-container.subdomain
+      s.onatrain-container.subdomain
     ];
-    missingSites = builtins.filter (site: !(builtins.elem site sites)) (expectedFileSites ++ expectedProxiedSites);
+    missingSites = builtins.filter (site: !(builtins.elem site virtualHosts)) (expectedFileSites ++ expectedProxiedSites);
+
+    notProbed = [
+      # localhost serves nginx's status page to Prometheus, and isn't a site.
+      "localhost"
+      # onatrain's server fetches the list of stations from National Rail before it listens, and
+      # exits if it can't, which it can't without the internet.
+      (onDomain s.onatrain-container.subdomain)
+    ];
+    sites = builtins.filter (name: !(builtins.elem name notProbed)) virtualHosts;
     # Sites beyond the expected ones are proxied if nginx's configuration says so.
     proxies = name:
       lib.any (location: location.proxyPass != null || lib.hasInfix "grpc_pass" location.extraConfig)
-      (lib.attrValues cfg.services.nginx.virtualHosts.${name}.locations);
+      (lib.attrValues s.nginx.virtualHosts.${name}.locations);
     proxiedSites = lib.unique (expectedProxiedSites ++ builtins.filter proxies sites);
+    webroot = onDomain s.nginx-config.webrootSubdomain;
   in {
     name = "example-server";
 
@@ -97,11 +102,13 @@ in
         ''-netdev vde,id=public,sock="$QEMU_VDE_SOCKET_1"''
       ];
 
-      # Records whether nginx got a response from a backend, which the test can't see from outside:
-      # nginx's own error pages have no upstream status. Each probe sends an X-Probe header, so that
-      # the test reads the line for that request.
+      # Records which virtual host answered each request and whether nginx got a response from a
+      # backend, neither of which the test can see from outside: a request for a site which nginx
+      # doesn't serve over HTTPS goes to its default virtual host, and nginx's own error pages have
+      # no upstream status. Each probe sends an X-Probe header, so that the test reads the line for
+      # that request.
       services.nginx.appendHttpConfig = ''
-        log_format probe '$http_x_probe $status $upstream_status';
+        log_format probe '$http_x_probe $status $upstream_status $server_name';
         access_log /var/log/nginx/probe.log probe;
       '';
 
@@ -169,15 +176,16 @@ in
       with subtest("the website is served over IPv4 and IPv6"):
           for address in ["${serverIPv4}", "[${serverIPv6}]"]:
               client.wait_until_succeeds(
-                  f"curl --fail --silent --insecure --resolve 'www.${domain}:443:{address}' "
-                  + "https://www.${domain}/ | grep -F 'An example site'",
+                  f"curl --fail --silent --insecure --resolve '${webroot}:443:{address}' "
+                  + "https://${webroot}/ | grep -F 'An example site'",
                   timeout=120,
               )
 
-      # A site which passes requests to a backend must get a response from it: any status below 500
-      # will do, since a 401 or a redirect to sign in still shows the backend is up, but nginx must
-      # have an upstream status, so that its own error pages don't count. A site which serves files
-      # or redirects must answer with a 2xx or 3xx. All sites are polled together, so that a failure
+      # Each site must be answered by its own virtual host. A site which passes requests to a backend
+      # must get a response from it: any status from 200 to 499 will do, since a 401 or a redirect to
+      # sign in still shows the backend is up, but nginx must have an upstream status, so that its
+      # own error pages don't count. A site which serves files or redirects must answer with a 2xx
+      # or 3xx. All sites are polled together, so that a failure
       # reports every site which isn't answering.
       with subtest("every site's backend answers"):
           import time
@@ -194,13 +202,16 @@ in
               if exit_code != 0:
                   return f"no response (curl exited {exit_code})"
               status = int(output)
+              logged = server.succeed(
+                  f"awk -v id={probe_id} '$1 == id {{ print $3, $4 }}' /var/log/nginx/probe.log",
+                  timeout=30,
+              ).split()
+              upstream, server_name = logged if len(logged) == 2 else ("", "")
+              if server_name != site:
+                  return f"status {status}, answered by {server_name or 'no logged virtual host'}"
               if site in proxied_sites:
-                  upstream = server.succeed(
-                      f"awk -v id={probe_id} '$1 == id {{ print $3 }}' /var/log/nginx/probe.log",
-                      timeout=30,
-                  ).strip()
-                  ok = 200 <= status < 500 and upstream not in ("", "-")
-                  return "ok" if ok else f"status {status}, upstream status {upstream or 'none'}"
+                  ok = 200 <= status < 500 and upstream != "-"
+                  return "ok" if ok else f"status {status}, upstream status {upstream}"
               return "ok" if 200 <= status < 400 else f"status {status}"
 
           # The containers' journals don't reach the console, so print the logs of units which have
