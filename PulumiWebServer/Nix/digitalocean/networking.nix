@@ -4,8 +4,10 @@
 #
 #   services.digitalocean-networking.droplet = lib.importJSON ./droplet.json;
 #
-# The public interface is named eth0, and the private (VPC) one, if any, eth1. Nothing here uses
-# the VPC, so eth1 gets its name but no address.
+# The interfaces are named `public` and `private` (the VPC) by their MAC addresses. The names lie
+# outside the kernel's ethN namespace, so a rename can't collide with a name the kernel gave the other
+# interface. The module passes the public name to the container modules as `primaryInterface`.
+# Nothing here uses the VPC, so `private` gets its name but no address.
 {
   lib,
   config,
@@ -64,12 +66,33 @@ in {
       }
     ];
 
+    _module.args.primaryInterface = "public";
+
+    systemd.network.links =
+      {
+        "10-public" = {
+          matchConfig.PermanentMACAddress = public.mac;
+          linkConfig.Name = "public";
+        };
+      }
+      // lib.optionalAttrs (private != null) {
+        "10-private" = {
+          matchConfig.PermanentMACAddress = private.mac;
+          linkConfig.Name = "private";
+        };
+      };
+
     networking = {
-      usePredictableInterfaceNames = false;
       dhcpcd.enable = false;
-      defaultGateway = public.ipv4.gateway;
-      defaultGateway6 = lib.mkIf (public.ipv6 != null) public.ipv6.gateway;
-      interfaces.eth0 = {
+      defaultGateway = {
+        address = public.ipv4.gateway;
+        interface = "public";
+      };
+      defaultGateway6 = lib.mkIf (public.ipv6 != null) {
+        address = public.ipv6.gateway;
+        interface = "public";
+      };
+      interfaces.public = {
         ipv4.addresses = [(withoutGateway public.ipv4)] ++ lib.optional (public.anchorIPv4 != null) (withoutGateway public.anchorIPv4);
         ipv6.addresses = lib.optional (public.ipv6 != null) (withoutGateway public.ipv6);
         ipv4.routes = [
@@ -84,13 +107,5 @@ in {
         };
       };
     };
-
-    services.udev.extraRules =
-      ''
-        ATTR{address}=="${public.mac}", NAME="eth0"
-      ''
-      + lib.optionalString (private != null) ''
-        ATTR{address}=="${private.mac}", NAME="eth1"
-      '';
   };
 }

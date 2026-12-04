@@ -23,7 +23,6 @@ in {
   services.digitalocean-networking.enable = true;
   services.digitalocean-networking.droplet = lib.importJSON ./droplet.json;
   networking.nameservers = ["8.8.8.8"];
-  _module.args.primaryInterface = "eth0";
 
   services.nginx-config.website = pkgs.writeTextDir "index.html" "<p>An example site.</p>";
 
@@ -75,7 +74,7 @@ in {
   services.public-dns.enable = true;
   services.public-dns.zone = userConfig.domain;
   services.public-dns.ipv4 = config.services.digitalocean-networking.droplet.public.ipv4.address;
-  services.public-dns.ipv6 = config.services.digitalocean-networking.droplet.public.ipv6.address;
+  services.public-dns.ipv6 = lib.mapNullable (a: a.address) config.services.digitalocean-networking.droplet.public.ipv6;
   # Syncthing's clients connect to its ports directly, so it has a name but no virtual host.
   services.public-dns.extraNames = ["syncthing.${userConfig.domain}"];
   services.public-dns.cnames."www.${userConfig.domain}" = userConfig.domain;

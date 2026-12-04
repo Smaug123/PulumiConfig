@@ -27,8 +27,8 @@ MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 
 @dataclass(frozen=True)
 class Address:
-    """An address with its network's prefix length, and a gateway inside that network; both in
-    canonical form."""
+    """An address with its network's prefix length, and its gateway; both in canonical form. The
+    gateway needn't lie inside the network: the module routes to it explicitly."""
 
     address: str
     prefix_length: int
@@ -49,7 +49,23 @@ class Droplet:
     private: Interface | None
 
 
+def strings(where: str, raw: Any, keys: list[str]) -> None:
+    """Raises ShapeError unless `raw` is an object whose `keys` are strings."""
+    if not isinstance(raw, dict):
+        raise ShapeError(f"{where}: expected an object, found {raw!r}")
+    for key in keys:
+        if not isinstance(raw.get(key), str):
+            raise ShapeError(f"{where}.{key}: expected a string, found {raw.get(key)!r}")
+
+
+class ShapeError(Exception):
+    """Metadata which isn't shaped as DigitalOcean documents it; parse_metadata turns it into an error."""
+
+
 def parse_address(where: str, version: int, raw: dict[str, Any]) -> Address | list[str]:
+    strings(where, raw, ["ip_address", "gateway"] + (["netmask"] if version == 4 else []))
+    if version == 6 and not isinstance(raw.get("cidr"), int):
+        raise ShapeError(f"{where}.cidr: expected an integer, found {raw.get('cidr')!r}")
     try:
         if version == 4:
             ipaddress.IPv4Address(raw["netmask"])
@@ -64,14 +80,13 @@ def parse_address(where: str, version: int, raw: dict[str, Any]) -> Address | li
         return [f"{where}: invalid netmask: {e}"]
     except ValueError as e:
         return [f"{where}: invalid IPv{version} address: {e}"]
-    if gateway not in interface.network:
-        return [f"{where}: the gateway {gateway} is outside the network {interface.network}"]
     return Address(str(interface.ip), interface.network.prefixlen, str(gateway))
 
 
 def parse_interface(where: str, raw: dict[str, Any]) -> Interface | list[str]:
+    strings(where, raw, ["mac"])
     errors = []
-    mac = str(raw["mac"]).lower()
+    mac = raw["mac"].lower()
     if not MAC.fullmatch(mac):
         errors.append(f"{where}: invalid MAC address {raw['mac']!r}")
 
@@ -94,10 +109,21 @@ def parse_interface(where: str, raw: dict[str, Any]) -> Interface | list[str]:
     return Interface(mac, ipv4, ipv6, anchor_ipv4)
 
 
-def parse_metadata(metadata: dict[str, Any]) -> Droplet | list[str]:
+def parse_metadata(metadata: Any) -> Droplet | list[str]:
+    try:
+        return parse_shaped_metadata(metadata)
+    except ShapeError as e:
+        return [f"unexpected metadata: {e}"]
+
+
+def parse_shaped_metadata(metadata: Any) -> Droplet | list[str]:
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("interfaces"), dict):
+        raise ShapeError("expected an object with an `interfaces` object")
     interfaces = metadata["interfaces"]
     public = interfaces.get("public", [])
     private = interfaces.get("private", [])
+    if not isinstance(public, list) or not isinstance(private, list):
+        raise ShapeError("interfaces.public and interfaces.private must be lists")
     errors = []
     if len(public) != 1:
         errors.append(f"expected exactly one public interface, found {len(public)}")

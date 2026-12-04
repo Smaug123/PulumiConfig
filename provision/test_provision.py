@@ -113,13 +113,12 @@ def edited(metadata: dict[str, Any], kind: str, field: str, key: str, value: Any
     return metadata
 
 
-@given(metadatas())
-def test_a_gateway_outside_its_network_is_rejected(case: tuple[dict[str, Any], dict[str, Any]]) -> None:
-    metadata, expected = case
-    _, network, _ = expected["public.ipv4"]
-    outside = network.broadcast_address + 1 if network.broadcast_address < ipaddress.IPv4Address("255.255.255.255") else network.network_address - 1
-    result = parse_metadata(edited(metadata, "public", "ipv4", "gateway", str(outside)))
-    assert isinstance(result, list) and any("gateway" in e for e in result), result
+@given(metadatas(), st.ip_addresses(v=4))
+def test_a_gateway_outside_its_network_is_kept(case: tuple[dict[str, Any], dict[str, Any]], gateway: ipaddress.IPv4Address) -> None:
+    """The module routes to the gateway explicitly, so it needn't lie inside the interface's network."""
+    metadata, _ = case
+    droplet = parsed(edited(metadata, "public", "ipv4", "gateway", str(gateway)))
+    assert droplet.public.ipv4.gateway == str(gateway)
 
 
 EXAMPLE = {
@@ -145,7 +144,11 @@ EXAMPLE = {
         (edited(EXAMPLE, "public", "ipv4", "netmask", "255.0.255.0"), "netmask"),
         (edited(EXAMPLE, "public", "ipv4", "ip_address", "not an address"), "address"),
         (edited(EXAMPLE, "public", "ipv6", "ip_address", "192.0.2.10"), "address"),
-        (edited(EXAMPLE, "public", "ipv4", "gateway", "198.51.100.1"), "gateway"),
+        (edited(EXAMPLE, "public", "ipv4", "gateway", "2001:db8::1"), "address"),
+        ({}, "unexpected"),
+        ({"interfaces": None}, "unexpected"),
+        ({"interfaces": {"public": [{"type": "public", "ipv4": EXAMPLE["interfaces"]["public"][0]["ipv4"]}]}}, "unexpected"),
+        (edited(EXAMPLE, "public", "ipv4", "gateway", None), "unexpected"),
     ],
 )
 def test_invalid_metadata_is_rejected(metadata: dict[str, Any], error: str) -> None:
