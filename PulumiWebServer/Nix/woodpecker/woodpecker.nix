@@ -45,6 +45,12 @@ in {
 
     services.woodpecker-server = {
       enable = true;
+      # The server keeps its data in SQLite, its default database, but Woodpecker only includes
+      # SQLite when built with the `sqlite` tag, which nixpkgs doesn't set. Without it, the server
+      # exits at startup with "database driver 'sqlite3' not supported".
+      package = pkgs.woodpecker-server.overrideAttrs (old: {
+        tags = (old.tags or []) ++ ["sqlite"];
+      });
       environment = {
         WOODPECKER_HOST = "https://${cfg.subdomain}.${cfg.domain}";
         WOODPECKER_SERVER_ADDR = "localhost:${toString cfg.port}";
