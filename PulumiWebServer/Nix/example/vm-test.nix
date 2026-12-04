@@ -4,7 +4,7 @@
 #
 # Certificates can't be issued without the internet, so nginx serves the self-signed ones which the
 # ACME module creates while it waits for real ones. The secrets have exactly secrets.json's keys,
-# with made-up values, encrypted to a key generated at build time.
+# with made-up values, encrypted in the VM to a key generated there.
 {
   pkgs,
   modules,
@@ -38,11 +38,7 @@
       else lib.mapAttrs (key: _: overrides.${service}.${key} or (madeUp service key)) keys)
     template;
 
-  secrets = pkgs.runCommand "example-secrets" {nativeBuildInputs = [pkgs.age];} ''
-    mkdir $out
-    age-keygen -o $out/age-key.txt
-    age -r "$(age-keygen -y $out/age-key.txt)" -o $out/secrets.json.age ${pkgs.writeText "secrets.json" (builtins.toJSON testSecrets)}
-  '';
+  secretsJson = pkgs.writeText "secrets.json" (builtins.toJSON testSecrets);
 in
   pkgs.testers.runNixOSTest ({nodes, ...}: let
     cfg = nodes.server;
@@ -56,6 +52,26 @@ in
       "${cfg.services.onatrain-container.subdomain}.${domain}"
     ];
     sites = builtins.filter (name: !(builtins.elem name notSites)) (builtins.attrNames cfg.services.nginx.virtualHosts);
+    # The sites which the example's services should serve, taken from the services' own settings
+    # rather than from nginx's virtual hosts, so that a service which stops declaring its site fails
+    # the test rather than dropping out of it.
+    expectedSites = let
+      s = cfg.services;
+    in
+      [domain]
+      ++ map (subdomain: "${subdomain}.${domain}") [
+        s.nginx-config.webrootSubdomain
+        s.apps-config.subdomain
+        s.radicale-container.subdomain
+        s.gitea-container.subdomain
+        s.miniflux-container.subdomain
+        s.woodpecker-config.subdomain
+        s.woodpecker-config.agent-subdomain
+        s.grafana-container.subdomain
+        s.puregym-container.subdomain
+        s.robocop-container.subdomain
+      ];
+    missingSites = builtins.filter (site: !(builtins.elem site sites)) expectedSites;
     # A site which passes requests to a backend, as opposed to serving files or redirecting.
     proxies = name:
       lib.any (location: location.proxyPass != null || lib.hasInfix "grpc_pass" location.extraConfig)
@@ -83,19 +99,28 @@ in
       ];
 
       # Records whether nginx got a response from a backend, which the test can't see from outside:
-      # nginx's own error pages have no upstream status.
+      # nginx's own error pages have no upstream status. Each probe sends an X-Probe header, so that
+      # the test reads the line for that request.
       services.nginx.appendHttpConfig = ''
-        log_format probe '$host $status $upstream_status';
+        log_format probe '$http_x_probe $status $upstream_status';
         access_log /var/log/nginx/probe.log probe;
       '';
 
-      environment.etc."age-key.txt" = {
-        source = "${secrets}/age-key.txt";
-        mode = "0400";
-      };
-      environment.etc."secrets.json.age" = {
-        source = "${secrets}/secrets.json.age";
-        mode = "0400";
+      # age's output differs on every run, so the key and ciphertext are made here rather than in the
+      # store, which keeps the test's derivations reproducible.
+      systemd.services.example-secrets = {
+        description = "Encrypt the test's secrets to a new age key";
+        requiredBy = ["json-secrets.service"];
+        before = ["json-secrets.service"];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        path = [pkgs.age];
+        script = ''
+          (umask 077 && age-keygen -o /etc/age-key.txt)
+          age -r "$(age-keygen -y /etc/age-key.txt)" -o /etc/secrets.json.age ${secretsJson}
+        '';
       };
     };
 
@@ -118,7 +143,7 @@ in
       };
     };
 
-    testScript = ''
+    testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}"; ''
       import json
 
       sites = json.loads('${builtins.toJSON sites}')
@@ -158,19 +183,25 @@ in
       with subtest("every site's backend answers"):
           import time
 
+          import uuid
+
           def probe(site: str) -> str:
-              # curl prints 000 when it gets no HTTP response at all.
-              status = int(client.succeed(
-                  "curl --silent --insecure --max-time 10 --output /dev/null --write-out '%{http_code}' "
-                  + f"--resolve '{site}:443:${serverIPv4}' https://{site}/ || true",
+              probe_id = uuid.uuid4().hex
+              exit_code, output = client.execute(
+                  f"curl --silent --insecure --max-time 10 --header 'X-Probe: {probe_id}' "
+                  + "--output /dev/null --write-out '%{http_code}' "
+                  + f"--resolve '{site}:443:${serverIPv4}' https://{site}/",
                   timeout=30,
-              ))
+              )
+              if exit_code != 0:
+                  return f"no response (curl exited {exit_code})"
+              status = int(output)
               if site in proxied_sites:
                   upstream = server.succeed(
-                      f"awk -v h={site} '$1 == h {{ last = $3 }} END {{ print last }}' /var/log/nginx/probe.log",
+                      f"awk -v id={probe_id} '$1 == id {{ print $3 }}' /var/log/nginx/probe.log",
                       timeout=30,
                   ).strip()
-                  ok = status < 500 and upstream not in ("", "-")
+                  ok = 200 <= status < 500 and upstream not in ("", "-")
                   return "ok" if ok else f"status {status}, upstream status {upstream or 'none'}"
               return "ok" if 200 <= status < 400 else f"status {status}"
 
