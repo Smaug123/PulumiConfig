@@ -91,12 +91,12 @@ in
               server.wait_for_unit(f"container@{c}.service")
 
       with subtest("the public interface gets the droplet's addresses"):
-          server.wait_for_unit("network-online.target")
+          server.wait_for_unit("network-addresses-public.service")
           server.succeed("ip -4 addr show dev public | grep -F 'inet ${serverIPv4}/'")
           server.succeed("ip -6 addr show dev public | grep -F 'inet6 ${serverIPv6}/'")
 
       server.wait_for_unit("nginx.service")
-      client.wait_for_unit("network-online.target")
+      client.wait_for_unit("network-addresses-eth1.service")
 
       with subtest("the website is served over IPv4 and IPv6"):
           for address in ["${serverIPv4}", "[${serverIPv6}]"]:
