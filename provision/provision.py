@@ -6,7 +6,7 @@ Usage:
     ./provision.py create NAME FLAKE/NAME/droplet.json --ssh-key FINGERPRINT
     # Commit droplet.json, and give FLAKE a nixosConfigurations.NAME which uses it with
     # nixosModules.digitalocean-disk; then:
-    ./provision.py install FLAKE NAME root@IP --known-hosts FLAKE/NAME/known_hosts --secrets SECRETS.json
+    ./provision.py install FLAKE NAME root@IP --known-hosts FLAKE/NAME/known_hosts --encrypted-secrets SECRETS.json.age
 
     ./provision.py metadata root@203.0.113.7 droplet.json   # describe an existing droplet
 
@@ -24,7 +24,9 @@ configuration on BUILD_HOST (as deploy.sh does) and copies it here, then runs ni
 partitions the disk with disko and installs the system. This store must trust BUILD_HOST's
 signatures (see the builder's signing key in the nix-darwin configuration). It puts the age key and
 the secrets, encrypted to that key, where the configuration's json-secrets module reads them, so that
-they decrypt on first boot.
+they decrypt on first boot. The secrets can be given as plaintext JSON (--secrets), or already
+encrypted to the key (--encrypted-secrets), such as another server's /etc/secrets.json.age. Either
+way, install first checks that they decrypt with the key to valid JSON.
 
 nixos-anywhere turns off host key checking for all its own connections (booting its installer by
 kexec changes the host key), including the one which carries the age key and the encrypted secrets,
@@ -337,6 +339,26 @@ in {
 }"""
 
 
+def secrets_ciphertext(args: argparse.Namespace) -> bytes:
+    """The secrets, encrypted to the age key. Raises unless they decrypt with the key to JSON, so that
+    a wrong key or a corrupt file stops install before it erases anything. The plaintext stays in
+    memory."""
+    if args.secrets is not None:
+        json.loads(args.secrets.read_text())
+        recipient = run(["age-keygen", "-y", str(args.age_key)]).strip()
+        ciphertext = subprocess.run(["age", "-r", recipient, str(args.secrets)], capture_output=True, check=True).stdout
+    else:
+        ciphertext = args.encrypted_secrets.read_bytes()
+    decrypted = subprocess.run(["age", "-d", "-i", str(args.age_key)], input=ciphertext, capture_output=True)
+    if decrypted.returncode != 0:
+        raise RuntimeError(f"the secrets don't decrypt with {args.age_key}:\n{decrypted.stderr.decode()}")
+    try:
+        json.loads(decrypted.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"the secrets decrypt with {args.age_key}, but not to JSON: {e}")
+    return ciphertext
+
+
 def realise(build_host: str, drv: str) -> str:
     [out] = run(["ssh", build_host, "nix-store", "--realise", drv]).split()
     return out
@@ -368,6 +390,7 @@ def install(args: argparse.Namespace) -> int:
     if mismatches:
         print(f"{args.host} isn't the droplet {args.configuration} describes; not erasing it:", *mismatches, sep="\n  ", file=sys.stderr)
         return 1
+    encrypted = secrets_ciphertext(args)
 
     # Build on the builder rather than dispatching to it from here, for the reason deploy.sh gives.
     drvs = [evaluated["toplevel"], evaluated["disko"]]
@@ -377,8 +400,6 @@ def install(args: argparse.Namespace) -> int:
     # nixos-anywhere reads the system from the local filesystem, so the outputs have to be here.
     run(["nix", "copy", "--from", builder, toplevel, disko])
 
-    recipient = run(["age-keygen", "-y", str(args.age_key)]).strip()
-    encrypted = subprocess.run(["age", "-r", recipient, str(args.secrets)], capture_output=True, check=True).stdout
     with tempfile.TemporaryDirectory() as extra:
         key, secrets = Path(extra) / key_path, Path(extra) / secrets_path
         for path in (key, secrets):
@@ -415,7 +436,12 @@ def main() -> int:
     install_parser.add_argument(
         "--known-hosts", type=Path, required=True, help="the droplet's host key, as `create` recorded it"
     )
-    install_parser.add_argument("--secrets", type=Path, required=True, help="the plaintext secrets JSON")
+    secrets = install_parser.add_mutually_exclusive_group(required=True)
+    secrets.add_argument("--secrets", type=Path, help="the plaintext secrets JSON")
+    secrets.add_argument(
+        "--encrypted-secrets", type=Path,
+        help="the secrets JSON already encrypted to the age key, such as another server's /etc/secrets.json.age",
+    )
     install_parser.add_argument(
         "--age-key", type=Path, default=Path.home() / ".age" / "secrets-key.txt",
         help="the age key the server decrypts the secrets with (default: ~/.age/secrets-key.txt)",

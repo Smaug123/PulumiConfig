@@ -53,7 +53,7 @@
           };
         };
         devShells = let
-          requirements = [dotnet-sdk pkgs.git pkgs.alejandra pkgs.lychee pkgs.jq (pkgs.python3.withPackages (ps: [ps.hypothesis ps.mypy ps.pytest]))];
+          requirements = [dotnet-sdk pkgs.git pkgs.alejandra pkgs.lychee pkgs.jq pkgs.age (pkgs.python3.withPackages (ps: [ps.hypothesis ps.mypy ps.pytest]))];
         in {
           default = pkgs.mkShell {
             buildInputs =
