@@ -95,8 +95,8 @@ jobs:
       - name: Evaluate the example server
         run: nix eval --raw ./PulumiWebServer/Nix#nixosConfigurations.example.config.system.build.toplevel.drvPath
 
-  dns-sync:
-    name: Test dns-sync
+  python:
+    name: Test the Python tools
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -105,12 +105,12 @@ jobs:
       - name: Enable Nix cache
         uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Type-check
-        run: nix develop .#ci --command mypy --strict dns-sync
+        run: nix develop .#ci --command mypy --strict dns-sync provision
       - name: Run the tests
-        run: nix develop .#ci --command pytest dns-sync
+        run: nix develop .#ci --command pytest dns-sync provision
 
   all-required-checks-complete:
-    needs: [check-dotnet-format, check-nix-format, build, shellcheck, linkcheck, nix-eval, dns-sync]
+    needs: [check-dotnet-format, check-nix-format, build, shellcheck, linkcheck, nix-eval, python]
     # Without always(), this job is skipped when a dependency fails, and GitHub counts a skipped
     # required check as passing. The action fails unless every dependency succeeded.
     if: ${{ always() }}

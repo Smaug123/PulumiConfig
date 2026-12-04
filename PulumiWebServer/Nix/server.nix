@@ -5,6 +5,7 @@
   imports = [
     ./apps/apps.nix
     ./container-journal.nix
+    ./digitalocean/networking.nix
     ./radicale/radicale-container.nix
     ./syncthing/syncthing-container.nix
     ./gitea/gitea-container.nix

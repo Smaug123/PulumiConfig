@@ -1,0 +1,25 @@
+{
+  "droplet_id": 1,
+  "hostname": "example",
+  "region": "lon1",
+  "interfaces": {
+    "public": [
+      {
+        "ipv4": {"ip_address": "192.0.2.10", "netmask": "255.255.255.0", "gateway": "192.0.2.1"},
+        "ipv6": {"ip_address": "2001:0DB8:0000:0000:0000:0000:0000:0010", "cidr": 64, "gateway": "2001:db8::1"},
+        "anchor_ipv4": {"ip_address": "10.20.0.5", "netmask": "255.255.0.0", "gateway": "10.20.0.1"},
+        "mac": "02:00:00:00:00:01",
+        "type": "public"
+      }
+    ],
+    "private": [
+      {
+        "ipv4": {"ip_address": "10.110.0.2", "netmask": "255.255.240.0", "gateway": "10.110.0.1"},
+        "mac": "02:00:00:00:00:02",
+        "type": "private"
+      }
+    ]
+  },
+  "dns": {"nameservers": ["10.110.15.254"]},
+  "features": {"dhcp_enabled": false}
+}
