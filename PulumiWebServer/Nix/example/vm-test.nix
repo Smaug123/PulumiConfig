@@ -55,28 +55,27 @@ in
     # The sites which the example's services should serve, taken from the services' own settings
     # rather than from nginx's virtual hosts, so that a service which stops declaring its site fails
     # the test rather than dropping out of it.
-    expectedSites = let
-      s = cfg.services;
-    in
-      [domain]
-      ++ map (subdomain: "${subdomain}.${domain}") [
-        s.nginx-config.webrootSubdomain
-        s.apps-config.subdomain
-        s.radicale-container.subdomain
-        s.gitea-container.subdomain
-        s.miniflux-container.subdomain
-        s.woodpecker-config.subdomain
-        s.woodpecker-config.agent-subdomain
-        s.grafana-container.subdomain
-        s.puregym-container.subdomain
-        s.robocop-container.subdomain
-      ];
-    missingSites = builtins.filter (site: !(builtins.elem site sites)) expectedSites;
-    # A site which passes requests to a backend, as opposed to serving files or redirecting.
+    # Whether each is proxied comes from here too, for the same reason: a service whose site stopped
+    # passing requests to it would otherwise count as a site serving files.
+    s = cfg.services;
+    onDomain = subdomain: "${subdomain}.${domain}";
+    expectedFileSites = [domain (onDomain s.nginx-config.webrootSubdomain) (onDomain s.apps-config.subdomain)];
+    expectedProxiedSites = map onDomain [
+      s.radicale-container.subdomain
+      s.gitea-container.subdomain
+      s.miniflux-container.subdomain
+      s.woodpecker-config.subdomain
+      s.woodpecker-config.agent-subdomain
+      s.grafana-container.subdomain
+      s.puregym-container.subdomain
+      s.robocop-container.subdomain
+    ];
+    missingSites = builtins.filter (site: !(builtins.elem site sites)) (expectedFileSites ++ expectedProxiedSites);
+    # Sites beyond the expected ones are proxied if nginx's configuration says so.
     proxies = name:
       lib.any (location: location.proxyPass != null || lib.hasInfix "grpc_pass" location.extraConfig)
       (lib.attrValues cfg.services.nginx.virtualHosts.${name}.locations);
-    proxiedSites = builtins.filter proxies sites;
+    proxiedSites = lib.unique (expectedProxiedSites ++ builtins.filter proxies sites);
   in {
     name = "example-server";
 
@@ -182,7 +181,6 @@ in
       # reports every site which isn't answering.
       with subtest("every site's backend answers"):
           import time
-
           import uuid
 
           def probe(site: str) -> str:
