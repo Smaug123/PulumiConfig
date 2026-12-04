@@ -1,10 +1,6 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    website = {
-      url = "github:Smaug123/static-site-pipeline";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     puregym-client = {
       url = "git+https://gitea.patrickstevens.co.uk/patrick/puregym-unofficial-dotnet";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -35,38 +31,33 @@
     self,
     nixpkgs,
     home-manager,
-    website,
     puregym-client,
     whisper-packages,
     robocop,
     robocop-dashboard,
     onatrain,
-  } @ inputs: let
-    system = "x86_64-linux";
-
-    # The website is platform-independent data, so we build it natively on an aarch64-linux builder
-    # rather than for x86_64-linux under Rosetta, where .NET (used by its Anki decks) crashes.
-    websitePkgs = import nixpkgs {
-      localSystem = "aarch64-linux";
-      crossSystem = system;
-    };
-    builtWebsite = website.lib.mkWebsite {pkgs = websitePkgs;};
-  in {
-    packages.aarch64-linux.website = builtWebsite;
-
-    nixosConfigurations.default = nixpkgs.lib.nixosSystem {
-      inherit system;
-      specialArgs = {
-        inherit system nixpkgs self;
+  } @ inputs: {
+    # The service modules and base settings, with the packages they need. A server's own
+    # configuration imports this; see nixosConfigurations.example.
+    nixosModules.default = {pkgs, ...}: let
+      system = pkgs.stdenv.hostPlatform.system;
+    in {
+      imports = [./server.nix];
+      _module.args = {
         puregym-client = puregym-client.packages.${system}.default;
         whisper-packages = whisper-packages.packages.${system};
         robocop = robocop.packages.${system}.default;
         robocop-dashboard = robocop-dashboard.packages.${system}.default;
         onatrain = onatrain.packages.${system}.default;
       };
+    };
+
+    # A complete server with placeholder values, showing what a configuration has to supply.
+    nixosConfigurations.example = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
       modules = [
-        ./configuration.nix
-        {services.nginx-config.website = builtWebsite;}
+        self.nixosModules.default
+        ./example/configuration.nix
       ];
     };
     nix.registry.nixpkgs.flake = nixpkgs;

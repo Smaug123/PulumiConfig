@@ -1,8 +1,8 @@
 #!/bin/sh
 
-# e.g. `PulumiWebServer/Nix`, the directory holding the Nix flake that you want on the remote machine.
-# Appropriate `networking.nix`, `hardware-configuration.nix`, and `ssh-keys.json` files, as output
-# by the `pulumi up` command, will end up written to this folder.
+# The directory holding the server's own flake: one whose `nixosConfigurations.default` imports this
+# repo's `nixosModules.default` and supplies the server's own values (see
+# `PulumiWebServer/Nix/example/configuration.nix`).
 NIX_FLAKE="$1"
 
 if [ ! -d "$NIX_FLAKE" ]; then
