@@ -31,9 +31,9 @@ in {
       description = lib.mdDoc "The server's public IPv4 address";
     };
     ipv6 = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nullOr lib.types.str;
       example = "2001:db8::1";
-      description = lib.mdDoc "The server's public IPv6 address";
+      description = lib.mdDoc "The server's public IPv6 address; if null, there are no AAAA records";
     };
     extraNames = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -68,7 +68,7 @@ in {
 
     services.public-dns.records =
       lib.sort (a: b: a.name < b.name || (a.name == b.name && a.type < b.type))
-      (lib.concatMap (name: [(record name "A" cfg.ipv4) (record name "AAAA" cfg.ipv6)]) addressNames
+      (lib.concatMap (name: [(record name "A" cfg.ipv4)] ++ lib.optional (cfg.ipv6 != null) (record name "AAAA" cfg.ipv6)) addressNames
         ++ lib.mapAttrsToList (name: target: record name "CNAME" target) cfg.cnames);
   };
 }

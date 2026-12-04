@@ -1,0 +1,164 @@
+"""Property tests for parsing a DigitalOcean droplet's metadata into the description the Nix module reads."""
+
+import ipaddress
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given, strategies as st
+
+from provision import Droplet, droplet_json, parse_metadata
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+IPv4 = tuple[ipaddress.IPv4Address, ipaddress.IPv4Network, ipaddress.IPv4Address]
+IPv6 = tuple[ipaddress.IPv6Address, ipaddress.IPv6Network, ipaddress.IPv6Address]
+
+
+def host_in(draw: st.DrawFn, network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> Any:
+    return network.network_address + draw(st.integers(1, network.num_addresses - 2))
+
+
+@st.composite
+def ipv4s(draw: st.DrawFn) -> tuple[dict[str, Any], IPv4]:
+    network = ipaddress.IPv4Network((draw(st.ip_addresses(v=4)), draw(st.integers(8, 30))), strict=False)
+    address, gateway = host_in(draw, network), host_in(draw, network)
+    return {"ip_address": str(address), "netmask": str(network.netmask), "gateway": str(gateway)}, (address, network, gateway)
+
+
+def written(draw: st.DrawFn, address: ipaddress.IPv6Address) -> str:
+    """An IPv6 address as DigitalOcean might write it: compressed or exploded, in either case."""
+    text = draw(st.sampled_from([str(address), address.exploded]))
+    return text.upper() if draw(st.booleans()) else text
+
+
+@st.composite
+def ipv6s(draw: st.DrawFn) -> tuple[dict[str, Any], IPv6]:
+    network = ipaddress.IPv6Network((draw(st.ip_addresses(v=6)), draw(st.integers(8, 126))), strict=False)
+    address, gateway = host_in(draw, network), host_in(draw, network)
+    raw = {"ip_address": written(draw, address), "cidr": network.prefixlen, "gateway": written(draw, gateway)}
+    return raw, (address, network, gateway)
+
+
+@st.composite
+def macs(draw: st.DrawFn) -> str:
+    mac = ":".join(f"{b:02x}" for b in draw(st.binary(min_size=6, max_size=6)))
+    return mac.upper() if draw(st.booleans()) else mac
+
+
+@st.composite
+def metadatas(draw: st.DrawFn) -> tuple[dict[str, Any], dict[str, Any]]:
+    """DigitalOcean's metadata, and what each address in it should parse to."""
+    expected: dict[str, Any] = {}
+
+    def interface(kind: str) -> dict[str, Any]:
+        raw: dict[str, Any] = {"mac": draw(macs()), "type": kind}
+        expected[f"{kind}.mac"] = raw["mac"].lower()
+        raw["ipv4"], expected[f"{kind}.ipv4"] = draw(ipv4s())
+        if kind == "public" and draw(st.booleans()):
+            raw["ipv6"], expected[f"{kind}.ipv6"] = draw(ipv6s())
+        if kind == "public" and draw(st.booleans()):
+            raw["anchor_ipv4"], expected[f"{kind}.anchor_ipv4"] = draw(ipv4s())
+        return raw
+
+    interfaces = {"public": [interface("public")]}
+    if draw(st.booleans()):
+        interfaces["private"] = [interface("private")]
+    metadata = {"interfaces": interfaces, "dns": {"nameservers": ["10.0.0.2"]}, "droplet_id": 1}
+    return metadata, expected
+
+
+def parsed(metadata: dict[str, Any]) -> Droplet:
+    result = parse_metadata(metadata)
+    assert isinstance(result, Droplet), result
+    return result
+
+
+@given(metadatas())
+def test_every_address_keeps_its_value_and_network_in_canonical_form(case: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    metadata, expected = case
+    droplet = parsed(metadata)
+    interfaces = {"public": droplet.public, "private": droplet.private}
+    for key, value in expected.items():
+        kind, field = key.split(".")
+        interface = interfaces[kind]
+        assert interface is not None
+        if field == "mac":
+            assert interface.mac == value
+            continue
+        address = getattr(interface, field)
+        assert address is not None, key
+        want_address, want_network, want_gateway = value
+        assert ipaddress.ip_interface(f"{address.address}/{address.prefix_length}").network == want_network
+        assert ipaddress.ip_address(address.address) == want_address
+        assert ipaddress.ip_address(address.gateway) == want_gateway
+        assert str(ipaddress.ip_address(address.address)) == address.address
+        assert str(ipaddress.ip_address(address.gateway)) == address.gateway
+    assert (droplet.private is None) == ("private.mac" not in expected)
+    assert (droplet.public.ipv6 is None) == ("public.ipv6" not in expected)
+    assert (droplet.public.anchor_ipv4 is None) == ("public.anchor_ipv4" not in expected)
+
+
+@given(metadatas())
+def test_the_description_is_plain_json(case: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    description = droplet_json(parsed(case[0]))
+    assert json.loads(json.dumps(description)) == description
+
+
+def edited(metadata: dict[str, Any], kind: str, field: str, key: str, value: Any) -> dict[str, Any]:
+    metadata = json.loads(json.dumps(metadata))
+    metadata["interfaces"][kind][0][field][key] = value
+    return metadata
+
+
+@given(metadatas(), st.ip_addresses(v=4))
+def test_a_gateway_outside_its_network_is_kept(case: tuple[dict[str, Any], dict[str, Any]], gateway: ipaddress.IPv4Address) -> None:
+    """The module routes to the gateway explicitly, so it needn't lie inside the interface's network."""
+    metadata, _ = case
+    droplet = parsed(edited(metadata, "public", "ipv4", "gateway", str(gateway)))
+    assert droplet.public.ipv4.gateway == str(gateway)
+
+
+EXAMPLE = {
+    "interfaces": {
+        "public": [
+            {
+                "mac": "02:00:00:00:00:01",
+                "type": "public",
+                "ipv4": {"ip_address": "192.0.2.10", "netmask": "255.255.255.0", "gateway": "192.0.2.1"},
+                "ipv6": {"ip_address": "2001:0DB8:0000:0000:0000:0000:0000:0010", "cidr": 64, "gateway": "2001:db8::1"},
+            }
+        ]
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "metadata, error",
+    [
+        ({"interfaces": {"public": []}}, "one public interface"),
+        ({"interfaces": {"public": EXAMPLE["interfaces"]["public"] * 2}}, "one public interface"),
+        ({"interfaces": {**EXAMPLE["interfaces"], "private": [EXAMPLE["interfaces"]["public"][0]] * 2}}, "at most one private"),
+        (edited(EXAMPLE, "public", "ipv4", "netmask", "255.0.255.0"), "netmask"),
+        (edited(EXAMPLE, "public", "ipv4", "ip_address", "not an address"), "address"),
+        (edited(EXAMPLE, "public", "ipv6", "ip_address", "192.0.2.10"), "address"),
+        (edited(EXAMPLE, "public", "ipv4", "gateway", "2001:db8::1"), "address"),
+        ({}, "unexpected"),
+        ({"interfaces": None}, "unexpected"),
+        ({"interfaces": {"public": [{"type": "public", "ipv4": EXAMPLE["interfaces"]["public"][0]["ipv4"]}]}}, "unexpected"),
+        (edited(EXAMPLE, "public", "ipv4", "gateway", None), "unexpected"),
+    ],
+)
+def test_invalid_metadata_is_rejected(metadata: dict[str, Any], error: str) -> None:
+    result = parse_metadata(metadata)
+    assert isinstance(result, list) and any(error in e for e in result), result
+
+
+def test_the_example_configurations_droplet_is_what_this_writes_for_the_example_metadata() -> None:
+    """Ties this tool's output to the Nix module, whose option types CI checks by evaluating the
+    example configuration."""
+    metadata = json.loads((Path(__file__).parent / "example-metadata.json").read_text())
+    example = json.loads((REPO / "PulumiWebServer/Nix/example/droplet.json").read_text())
+    assert droplet_json(parsed(metadata)) == example

@@ -1,0 +1,30 @@
+{
+  "public": {
+    "mac": "02:00:00:00:00:01",
+    "ipv4": {
+      "address": "192.0.2.10",
+      "prefixLength": 24,
+      "gateway": "192.0.2.1"
+    },
+    "ipv6": {
+      "address": "2001:db8::10",
+      "prefixLength": 64,
+      "gateway": "2001:db8::1"
+    },
+    "anchorIPv4": {
+      "address": "10.20.0.5",
+      "prefixLength": 16,
+      "gateway": "10.20.0.1"
+    }
+  },
+  "private": {
+    "mac": "02:00:00:00:00:02",
+    "ipv4": {
+      "address": "10.110.0.2",
+      "prefixLength": 20,
+      "gateway": "10.110.0.1"
+    },
+    "ipv6": null,
+    "anchorIPv4": null
+  }
+}

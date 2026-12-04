@@ -11,13 +11,18 @@
   sshKeys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE example"];
   prometheusCfg = config.services.prometheus-container;
 in {
-  # Hardware and networking: a real server describes its own machine here.
+  # Hardware: a real server describes its own machine here.
   boot.loader.grub.device = "/dev/vda";
   fileSystems."/" = {
     device = "/dev/vda1";
     fsType = "ext4";
   };
-  _module.args.primaryInterface = "eth0";
+
+  # Networking, from a droplet description which provision/provision.py wrote for
+  # provision/example-metadata.json.
+  services.digitalocean-networking.enable = true;
+  services.digitalocean-networking.droplet = lib.importJSON ./droplet.json;
+  networking.nameservers = ["8.8.8.8"];
 
   services.nginx-config.website = pkgs.writeTextDir "index.html" "<p>An example site.</p>";
 
@@ -68,8 +73,8 @@ in {
 
   services.public-dns.enable = true;
   services.public-dns.zone = userConfig.domain;
-  services.public-dns.ipv4 = "192.0.2.1";
-  services.public-dns.ipv6 = "2001:db8::1";
+  services.public-dns.ipv4 = config.services.digitalocean-networking.droplet.public.ipv4.address;
+  services.public-dns.ipv6 = lib.mapNullable (a: a.address) config.services.digitalocean-networking.droplet.public.ipv6;
   # Syncthing's clients connect to its ports directly, so it has a name but no virtual host.
   services.public-dns.extraNames = ["syncthing.${userConfig.domain}"];
   services.public-dns.cnames."www.${userConfig.domain}" = userConfig.domain;
