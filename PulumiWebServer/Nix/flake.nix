@@ -1,10 +1,6 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    puregym-client = {
-      url = "git+https://gitea.patrickstevens.co.uk/patrick/puregym-unofficial-dotnet";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -35,7 +31,6 @@
     self,
     nixpkgs,
     home-manager,
-    puregym-client,
     whisper-packages,
     robocop,
     robocop-dashboard,
@@ -49,7 +44,14 @@
     in {
       imports = [./server.nix];
       _module.args = {
-        puregym-client = puregym-client.packages.${system}.default;
+        # The PureGym client (gitea.patrickstevens.co.uk/patrick/puregym-unofficial-dotnet) no
+        # longer builds against this nixpkgs, and PureGym's API has moved on from it anyway. Until
+        # it's rewritten, the service runs with a client which always fails: the server still
+        # answers, but every gym-data endpoint returns an error.
+        puregym-client = pkgs.writeShellScriptBin "PureGym.App" ''
+          echo "PureGym.App: no PureGym client is installed" >&2
+          exit 1
+        '';
         whisper-packages = whisper-packages.packages.${system};
         robocop = robocop.packages.${system}.default;
         robocop-dashboard = robocop-dashboard.packages.${system}.default;
