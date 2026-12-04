@@ -25,6 +25,10 @@
       url = "github:Smaug123/train-planner";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    disko = {
+      url = "github:nix-community/disko";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = {
@@ -36,6 +40,7 @@
     robocop,
     robocop-dashboard,
     onatrain,
+    disko,
   } @ inputs: {
     # The service modules and base settings, with the packages they need. A server's own
     # configuration imports this; see nixosConfigurations.example.
@@ -53,10 +58,17 @@
     };
 
     # A complete server with placeholder values, showing what a configuration has to supply.
+    # The disk layout of a droplet installed by nixos-anywhere. It's separate from the default module
+    # because it must not be imported for a droplet installed any other way; see digitalocean/disk.nix.
+    nixosModules.digitalocean-disk = {
+      imports = [disko.nixosModules.disko ./digitalocean/disk.nix];
+    };
+
     nixosConfigurations.example = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         self.nixosModules.default
+        self.nixosModules.digitalocean-disk
         ./example/configuration.nix
       ];
     };

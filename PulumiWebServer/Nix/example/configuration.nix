@@ -11,12 +11,8 @@
   sshKeys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE example"];
   prometheusCfg = config.services.prometheus-container;
 in {
-  # Hardware: a real server describes its own machine here.
-  boot.loader.grub.device = "/dev/vda";
-  fileSystems."/" = {
-    device = "/dev/vda1";
-    fsType = "ext4";
-  };
+  # The hardware is a droplet installed by nixos-anywhere: see nixosModules.digitalocean-disk, which
+  # flake.nix imports alongside this.
 
   # Networking, from a droplet description which provision/provision.py wrote for
   # provision/example-metadata.json.
