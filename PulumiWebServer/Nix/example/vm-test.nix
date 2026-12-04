@@ -78,11 +78,8 @@ in
     # if it can't, which it can't without the internet. Its site must still be answered by its own
     # virtual host, which must try to reach it, but the attempt is expected to fail.
     offlineSites = [(onDomain s.onatrain-container.subdomain)];
-    # Sites beyond the expected ones are proxied if nginx's configuration says so.
-    proxies = name:
-      lib.any (location: location.proxyPass != null || lib.hasInfix "grpc_pass" location.extraConfig)
-      (lib.attrValues s.nginx.virtualHosts.${name}.locations);
-    proxiedSites = lib.unique (expectedProxiedSites ++ builtins.filter proxies sites);
+    # Every site must be one of the expected ones, so that the test says what each should do.
+    unexpectedSites = builtins.filter (site: !(builtins.elem site (expectedFileSites ++ expectedProxiedSites))) sites;
     webroot = onDomain s.nginx-config.webrootSubdomain;
   in {
     name = "example-server";
@@ -153,11 +150,12 @@ in
     };
 
     testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}";
-    assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}"; ''
+    assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}";
+    assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}"; ''
       import json
 
       sites = json.loads('${builtins.toJSON sites}')
-      proxied_sites = set(json.loads('${builtins.toJSON proxiedSites}'))
+      proxied_sites = set(json.loads('${builtins.toJSON expectedProxiedSites}'))
       offline_sites = set(json.loads('${builtins.toJSON offlineSites}'))
       containers = json.loads('${builtins.toJSON containers}')
 
@@ -219,7 +217,11 @@ in
               if site in offline_sites:
                   return "ok" if upstream not in ("", "-") else f"status {status}, no upstream attempted"
               if site in proxied_sites:
-                  ok = 200 <= status < 500 and upstream not in ("", "-")
+                  # The last status is from the backend which answered; nginx can turn a backend's
+                  # failure into a page of its own with an error_page, so the status the client sees
+                  # isn't enough.
+                  final = upstream.split(",")[-1].strip()
+                  ok = 200 <= status < 500 and final.isdigit() and 200 <= int(final) < 500
                   return "ok" if ok else f"status {status}, upstream status {upstream or 'none'}"
               return "ok" if 200 <= status < 400 else f"status {status}"
 
