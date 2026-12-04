@@ -20,9 +20,10 @@ digitalocean-networking module.
 
 `install` erases the droplet's disk, so first it checks, over SSH authenticated by the recorded host
 key, that the droplet's metadata matches the configuration's droplet description. It builds the
-configuration on BUILD_HOST (as deploy.sh does), then runs nixos-anywhere, which partitions the disk
-with disko and installs the system, copying it straight from BUILD_HOST. It puts the age key and the
-secrets, encrypted to that key, where the configuration's json-secrets module reads them, so that
+configuration on BUILD_HOST (as deploy.sh does) and copies it here, then runs nixos-anywhere, which
+partitions the disk with disko and installs the system. This store must trust BUILD_HOST's
+signatures (see the builder's signing key in the nix-darwin configuration). It puts the age key and
+the secrets, encrypted to that key, where the configuration's json-secrets module reads them, so that
 they decrypt on first boot.
 
 nixos-anywhere turns off host key checking for all its own connections (booting its installer by
@@ -346,6 +347,8 @@ def install(args: argparse.Namespace) -> int:
     builder = f"ssh-ng://{args.build_host}"
     run(["nix", "copy", "--derivation", "--to", builder, *drvs])
     toplevel, disko = (realise(args.build_host, drv) for drv in drvs)
+    # nixos-anywhere reads the system from the local filesystem, so the outputs have to be here.
+    run(["nix", "copy", "--from", builder, toplevel, disko])
 
     recipient = run(["age-keygen", "-y", str(args.age_key)]).strip()
     encrypted = subprocess.run(["age", "-r", recipient, str(args.secrets)], capture_output=True, check=True).stdout
@@ -357,14 +360,7 @@ def install(args: argparse.Namespace) -> int:
         secrets.write_bytes(encrypted)
         for path in (key, secrets):
             os.chmod(path, 0o600)
-        # With the builder as its store, nixos-anywhere copies the system from there to the droplet,
-        # which accepts the unsigned paths over root SSH; the local store would refuse them.
-        result = subprocess.run(
-            [
-                "nixos-anywhere", "--option", "store", builder,
-                "--store-paths", disko, toplevel, "--extra-files", extra, args.host,
-            ]
-        )
+        result = subprocess.run(["nixos-anywhere", "--store-paths", disko, toplevel, "--extra-files", extra, args.host])
     if result.returncode != 0:
         return result.returncode
     ip = args.host.split("@")[-1]
