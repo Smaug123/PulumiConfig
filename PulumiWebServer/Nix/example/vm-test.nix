@@ -23,8 +23,14 @@ in
     cfg = nodes.server;
     domain = cfg.services.nginx-config.domain;
     containers = builtins.attrNames cfg.containers;
-    # localhost serves nginx's status page to Prometheus, and isn't a site.
-    sites = builtins.filter (name: name != "localhost") (builtins.attrNames cfg.services.nginx.virtualHosts);
+    notSites = [
+      # localhost serves nginx's status page to Prometheus, and isn't a site.
+      "localhost"
+      # onatrain's server fetches the list of stations from National Rail before it listens, and
+      # exits if it can't, which it can't without the internet.
+      "${cfg.services.onatrain-container.subdomain}.${domain}"
+    ];
+    sites = builtins.filter (name: !(builtins.elem name notSites)) (builtins.attrNames cfg.services.nginx.virtualHosts);
   in {
     name = "example-server";
 
@@ -107,14 +113,23 @@ in
               )
 
       # A site whose backend is down answers 502 or 504; an error from the backend itself, such as a
-      # 401 or a redirect to sign in, still shows the backend is up.
+      # 401 or a redirect to sign in, still shows the backend is up. All sites are polled together,
+      # so that a failure reports every site which isn't answering.
       with subtest("every site's backend answers"):
-          for site in sites:
-              client.wait_until_succeeds(
-                  "code=$(curl --silent --insecure --output /dev/null --write-out '%{http_code}' "
-                  + f"--resolve '{site}:443:${serverIPv4}' https://{site}/); "
-                  + "echo \"$code\"; [ \"$code\" -ge 200 ] && [ \"$code\" -lt 500 ]",
-                  timeout=300,
-              )
+          import time
+
+          def status(site: str) -> int:
+              # curl prints 000 when it gets no HTTP response at all.
+              return int(client.succeed(
+                  "curl --silent --insecure --output /dev/null --write-out '%{http_code}' "
+                  + f"--resolve '{site}:443:${serverIPv4}' https://{site}/ || true"
+              ))
+
+          pending = set(sites)
+          deadline = time.monotonic() + 300
+          while pending and time.monotonic() < deadline:
+              pending = {site for site in pending if not 200 <= status(site) < 500}
+              time.sleep(5)
+          assert not pending, f"sites without a working backend: { {site: status(site) for site in sorted(pending)} }"
     '';
   })
