@@ -6,20 +6,29 @@ Usage:
     ./provision.py create NAME FLAKE/NAME/droplet.json --ssh-key FINGERPRINT
     # Commit droplet.json, and give FLAKE a nixosConfigurations.NAME which uses it with
     # nixosModules.digitalocean-disk; then:
-    ./provision.py install FLAKE NAME root@IP --secrets SECRETS.json
+    ./provision.py install FLAKE NAME root@IP --known-hosts FLAKE/NAME/known_hosts --secrets SECRETS.json
 
     ./provision.py metadata root@203.0.113.7 droplet.json   # describe an existing droplet
 
 `create` makes an Ubuntu droplet (nixos-anywhere replaces Ubuntu, but needs something running to
-start from), waits for SSH, and describes the droplet's network interfaces. DigitalOcean doesn't run
+start from), waits for SSH, records the droplet's host key in known_hosts beside the description,
+and describes the droplet's network interfaces. DigitalOcean doesn't run
 DHCP for droplets' public addresses, so a NixOS droplet configures them statically: this fetches the
 droplet's metadata over SSH (it's only served to the droplet itself), checks it, and writes just the
 interfaces' MAC addresses, addresses, prefix lengths and gateways, in canonical form, for the
 digitalocean-networking module.
 
-`install` builds the configuration on BUILD_HOST (as deploy.sh does), then runs nixos-anywhere,
-which partitions the disk with disko and installs the system. It puts the age key and the secrets,
-encrypted to that key, in /etc, so that they decrypt on first boot. It erases the droplet's disk.
+`install` erases the droplet's disk, so first it checks, over SSH authenticated by the recorded host
+key, that the droplet's metadata matches the configuration's droplet description. It builds the
+configuration on BUILD_HOST (as deploy.sh does), then runs nixos-anywhere, which partitions the disk
+with disko and installs the system, copying it straight from BUILD_HOST. It puts the age key and the
+secrets, encrypted to that key, where the configuration's json-secrets module reads them, so that
+they decrypt on first boot.
+
+nixos-anywhere turns off host key checking for its own connections (it has to: booting its
+installer by kexec changes the host key), so the check above is the only authentication of the
+target. A machine which took over the droplet's address between the check and nixos-anywhere's
+first connection would receive the age key.
 
 `create` needs doctl, authenticated with `doctl auth init`; `install` needs nixos-anywhere and age.
 The repository's dev shell has them all.
@@ -36,7 +45,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 METADATA_URL = "http://169.254.169.254/metadata/v1.json"
@@ -190,6 +199,31 @@ def public_ipv4(droplets: Any) -> str | list[str]:
     return str(ipaddress.IPv4Address(addresses[0]))
 
 
+def droplet_mismatches(expected: Any, actual: Droplet) -> list[str]:
+    """Where `expected`, a configuration's digitalocean-networking droplet description, differs from
+    the droplet `actual`."""
+
+    def flatten(value: Any, prefix: str) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            return {prefix: value}
+        return {k: v for key, child in value.items() for k, v in flatten(child, f"{prefix}.{key}" if prefix else key).items()}
+
+    wanted, found = flatten(expected, ""), flatten(droplet_json(actual), "")
+    return [
+        f"{key}: the configuration has {wanted.get(key)!r}, the droplet {found.get(key)!r}"
+        for key in sorted(wanted.keys() | found.keys())
+        if wanted.get(key) != found.get(key)
+    ]
+
+
+def extra_file_path(path: str) -> Path:
+    """Where an absolute path on the new system goes in nixos-anywhere's --extra-files directory."""
+    posix = PurePosixPath(path)
+    if not posix.is_absolute() or ".." in posix.parts or len(posix.parts) < 2:
+        raise ValueError(f"expected an absolute path to a file, found {path!r}")
+    return Path(*posix.parts[1:])
+
+
 # Everything below performs effects.
 
 
@@ -201,7 +235,8 @@ def run(argv: list[str]) -> str:
 
 
 def fetch_metadata(host: str, ssh_options: list[str]) -> dict[str, Any]:
-    metadata: dict[str, Any] = json.loads(run(["ssh", *ssh_options, host, f"curl -fsS {METADATA_URL}"]))
+    command = ["ssh", *ssh_options, "-o", "BatchMode=yes", host, f"curl -fsS {METADATA_URL}"]
+    metadata: dict[str, Any] = json.loads(run(command))
     return metadata
 
 
@@ -217,9 +252,13 @@ def describe(host: str, ssh_options: list[str], output: Path) -> int:
 
 
 def wait_for_ssh(host: str, ssh_options: list[str], attempts: int = 30, delay: int = 10) -> None:
+    command = ["ssh", *ssh_options, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "true"]
     for _ in range(attempts):
-        if subprocess.run(["ssh", *ssh_options, "-o", "ConnectTimeout=10", host, "true"], capture_output=True).returncode == 0:
-            return
+        try:
+            if subprocess.run(command, capture_output=True, timeout=30).returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
         time.sleep(delay)
     raise RuntimeError(f"couldn't SSH to {host} after {attempts} attempts")
 
@@ -240,12 +279,14 @@ def create(args: argparse.Namespace) -> int:
         return 1
     print(f"Created {args.name} at {ip}")
     host = f"root@{ip}"
-    # Trust the new droplet's Ubuntu host key on first use, but don't record it in ~/.ssh/known_hosts:
-    # installing NixOS replaces it.
-    with tempfile.TemporaryDirectory() as directory:
-        ssh_options = ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={directory}/known_hosts"]
-        wait_for_ssh(host, ssh_options)
-        return describe(host, ssh_options, args.output)
+    # Trust the new droplet's Ubuntu host key on first use, recording it beside the description for
+    # `install` to check, rather than in ~/.ssh/known_hosts: installing NixOS replaces it.
+    known_hosts = args.output.with_name("known_hosts")
+    known_hosts.parent.mkdir(parents=True, exist_ok=True)
+    ssh_options = ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}"]
+    wait_for_ssh(host, ssh_options)
+    print(f"Recorded the droplet's host key in {known_hosts}")
+    return describe(host, ssh_options, args.output)
 
 
 def realise(build_host: str, drv: str) -> str:
@@ -254,27 +295,46 @@ def realise(build_host: str, drv: str) -> str:
 
 
 def install(args: argparse.Namespace) -> int:
-    build = f"{args.flake}#nixosConfigurations.{json.dumps(args.configuration)}.config.system.build"
-    drvs = [run(["nix", "eval", "--raw", f"{build}.{part}.drvPath"]) for part in ("toplevel", "diskoScript")]
+    configuration = f"{args.flake}#nixosConfigurations.{json.dumps(args.configuration)}.config"
+    expected = json.loads(run(["nix", "eval", "--json", f"{configuration}.services.digitalocean-networking.droplet"]))
+    key_path, secrets_path = (
+        extra_file_path(run(["nix", "eval", "--raw", f"{configuration}.services.json-secrets.{option}", "--apply", "toString"]))
+        for option in ("ageKeyFile", "encryptedSecretsFile")
+    )
+
+    ssh_options = ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={args.known_hosts}"]
+    droplet = parse_metadata(fetch_metadata(args.host, ssh_options))
+    if isinstance(droplet, list):
+        print("The droplet's metadata isn't as expected:", *droplet, sep="\n  ", file=sys.stderr)
+        return 1
+    mismatches = droplet_mismatches(expected, droplet)
+    if mismatches:
+        print(f"{args.host} isn't the droplet {args.configuration} describes; not erasing it:", *mismatches, sep="\n  ", file=sys.stderr)
+        return 1
+
     # Build on the builder rather than dispatching to it from here, for the reason deploy.sh gives.
+    drvs = [run(["nix", "eval", "--raw", f"{configuration}.system.build.{part}.drvPath"]) for part in ("toplevel", "diskoScript")]
     builder = f"ssh-ng://{args.build_host}"
     run(["nix", "copy", "--derivation", "--to", builder, *drvs])
     toplevel, disko = (realise(args.build_host, drv) for drv in drvs)
-    run(["nix", "copy", "--from", builder, toplevel, disko])
 
     recipient = run(["age-keygen", "-y", str(args.age_key)]).strip()
+    encrypted = subprocess.run(["age", "-r", recipient, str(args.secrets)], capture_output=True, check=True).stdout
     with tempfile.TemporaryDirectory() as extra:
-        etc = Path(extra) / "etc"
-        etc.mkdir()
-        key = etc / "age-key.txt"
+        key, secrets = Path(extra) / key_path, Path(extra) / secrets_path
+        for path in (key, secrets):
+            path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(args.age_key, key)
-        os.chmod(key, 0o600)
-        encrypted = subprocess.run(["age", "-r", recipient, str(args.secrets)], capture_output=True, check=True).stdout
-        (etc / "secrets.json.age").write_bytes(encrypted)
-        os.chmod(etc / "secrets.json.age", 0o600)
-        # nixos-anywhere is interactive (it asks to trust the droplet's host key), so it gets the terminal.
+        secrets.write_bytes(encrypted)
+        for path in (key, secrets):
+            os.chmod(path, 0o600)
+        # With the builder as its store, nixos-anywhere copies the system from there to the droplet,
+        # which accepts the unsigned paths over root SSH; the local store would refuse them.
         result = subprocess.run(
-            ["nixos-anywhere", "--store-paths", disko, toplevel, "--extra-files", extra, args.host]
+            [
+                "nixos-anywhere", "--option", "store", builder,
+                "--store-paths", disko, toplevel, "--extra-files", extra, args.host,
+            ]
         )
     if result.returncode != 0:
         return result.returncode
@@ -301,6 +361,9 @@ def main() -> int:
     install_parser.add_argument("flake", help="the flake holding the configuration")
     install_parser.add_argument("configuration", help="which of the flake's nixosConfigurations")
     install_parser.add_argument("host", help="where to SSH to, such as root@203.0.113.7")
+    install_parser.add_argument(
+        "--known-hosts", type=Path, required=True, help="the droplet's host key, as `create` recorded it"
+    )
     install_parser.add_argument("--secrets", type=Path, required=True, help="the plaintext secrets JSON")
     install_parser.add_argument(
         "--age-key", type=Path, default=Path.home() / ".age" / "secrets-key.txt",

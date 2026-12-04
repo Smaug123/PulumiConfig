@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from hypothesis import given, strategies as st
 
-from provision import Droplet, droplet_json, parse_metadata, public_ipv4
+from provision import Droplet, droplet_json, droplet_mismatches, extra_file_path, parse_metadata, public_ipv4
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -179,3 +179,34 @@ def test_the_public_address_is_read_from_doctls_output() -> None:
     assert isinstance(public_ipv4([droplet, droplet]), list)
     assert isinstance(public_ipv4([{"networks": {"v4": []}}]), list)
     assert isinstance(public_ipv4({}), list)
+
+
+@given(metadatas())
+def test_a_droplet_matches_its_own_description(case: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    droplet = parsed(case[0])
+    assert droplet_mismatches(droplet_json(droplet), droplet) == []
+
+
+@given(metadatas(), macs())
+def test_a_droplet_with_another_mac_address_does_not_match(case: tuple[dict[str, Any], dict[str, Any]], mac: str) -> None:
+    metadata, _ = case
+    droplet = parsed(metadata)
+    other = json.loads(json.dumps(metadata))
+    other["interfaces"]["public"][0]["mac"] = mac
+    if mac.lower() != droplet.public.mac:
+        mismatches = droplet_mismatches(droplet_json(droplet), parsed(other))
+        assert any("public.mac" in m for m in mismatches), mismatches
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [("/etc/age-key.txt", "etc/age-key.txt"), ("/var/lib/secrets/secrets.json.age", "var/lib/secrets/secrets.json.age")],
+)
+def test_a_configured_path_becomes_a_path_under_the_new_root(path: str, expected: str) -> None:
+    assert extra_file_path(path) == Path(expected)
+
+
+@pytest.mark.parametrize("path", ["etc/age-key.txt", "/etc/../root/key", "/", ""])
+def test_a_configured_path_must_be_an_absolute_file_path(path: str) -> None:
+    with pytest.raises(ValueError):
+        extra_file_path(path)
