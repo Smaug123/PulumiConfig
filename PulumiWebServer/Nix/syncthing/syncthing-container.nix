@@ -64,6 +64,11 @@ in {
     networking.firewall.allowedTCPPorts = [syncPort];
     networking.firewall.allowedUDPPorts = [syncPort discoveryPort];
 
+    services.backups.sources.syncthing = {
+      paths = [filesystem_folder];
+      units = ["container@syncthing.service"];
+    };
+
     containers.syncthing = {
       autoStart = true;
       privateNetwork = true;

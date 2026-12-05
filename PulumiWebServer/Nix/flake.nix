@@ -81,6 +81,36 @@
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       modules = [self.nixosModules.default ./example/configuration.nix];
     };
+
+    # A server which backs up files but has no PostgreSQL, which the example doesn't cover. CI
+    # evaluates it rather than building it.
+    checks.x86_64-linux.backups-without-postgres =
+      (nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          ./secrets/secrets.nix
+          ./backups/backups.nix
+          {
+            services.backups = {
+              enable = true;
+              sources.files = {
+                paths = ["/srv/files"];
+                units = ["files.service"];
+              };
+            };
+            boot.loader.grub.enable = false;
+            fileSystems."/" = {
+              device = "/dev/vda";
+              fsType = "ext4";
+            };
+            system.stateVersion = "25.11";
+          }
+        ];
+      })
+      .config
+      .system
+      .build
+      .toplevel;
     nix.registry.nixpkgs.flake = nixpkgs;
   };
 }

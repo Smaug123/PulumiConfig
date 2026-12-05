@@ -63,6 +63,14 @@ in {
       environmentFile = "/preserve/woodpecker/woodpecker-combined-secrets.txt";
     };
 
+    # The server runs as a dynamic user, whose state systemd keeps under /var/lib/private. The
+    # agent is stopped with it, since restarting the agent starts woodpecker-secret, and with it
+    # Gitea's container.
+    services.backups.sources.woodpecker = {
+      paths = ["/var/lib/private/woodpecker-server"];
+      units = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
+    };
+
     services.woodpecker-agents = {
       agents = {
         docker-agent = {

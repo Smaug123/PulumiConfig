@@ -34,6 +34,10 @@
     robocop.target_github_user_id = "1";
     # Miniflux reads this as an environment file.
     miniflux.admin_password = "ADMIN_USERNAME=admin\nADMIN_PASSWORD=miniflux-placeholder\n";
+    # A repository on the server's own disk, which needs no credentials.
+    # A restic REST server on the client.
+    backup.repository = "rest:http://${droplet.public.ipv4.gateway}:8000/server";
+    backup.environment = "";
   };
   # An override for a key which secrets.json lacks would hide that it's missing.
   unknownOverrides = lib.concatLists (lib.mapAttrsToList (service: keys:
@@ -81,6 +85,27 @@ in
     # configuration under test.
     expectedContainers = ["gitea" "grafana" "miniflux" "onatrain" "prometheus" "puregym" "radicale" "robocop" "syncthing"];
     missingContainers = builtins.filter (c: !(builtins.elem c containers)) expectedContainers;
+
+    # The services whose data the example backs up, and the data which a writable bind mount gives a
+    # container but which isn't worth restoring. Every other writable bind mount must be backed up,
+    # so that a service which starts keeping data somewhere new can't be left out of the backups
+    # unnoticed.
+    expectedBackupSources = ["gitea" "miniflux" "radicale" "syncthing" "woodpecker"];
+    missingBackupSources = builtins.filter (name: !(s.backups.sources ? ${name})) expectedBackupSources;
+    notBackedUp = [
+      # Metrics, and Grafana's sessions and preferences: its dashboards are in the configuration.
+      "/preserve/prometheus"
+      "/preserve/grafana"
+      # PureGym's sign-in token, which it fetches again.
+      "/run/puregym"
+    ];
+    backedUp = lib.concatMap (source: source.paths) (lib.attrValues s.backups.sources);
+    writableMounts = lib.concatMap (container:
+      lib.mapAttrsToList (mountPoint: mount:
+        if mount.hostPath != null
+        then mount.hostPath
+        else mountPoint) (lib.filterAttrs (_: mount: !mount.isReadOnly) container.bindMounts)) (lib.attrValues cfg.containers);
+    unbackedMounts = builtins.filter (path: !(builtins.elem path (backedUp ++ notBackedUp))) writableMounts;
 
     # localhost serves nginx's status page to Prometheus, and isn't a site.
     sites = builtins.filter (name: name != "localhost") virtualHosts;
@@ -142,6 +167,11 @@ in
 
     # A machine on the server's subnet, at the address the server uses as its gateway.
     nodes.client = {
+      services.restic.server = {
+        enable = true;
+        extraFlags = ["--no-auth"];
+      };
+      networking.firewall.allowedTCPPorts = [8000];
       virtualisation.vlans = [1];
       networking.interfaces.eth1 = {
         ipv4.addresses = [
@@ -161,8 +191,11 @@ in
 
     testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}";
     assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}";
-    assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}"; ''
+    assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}";
+    assert lib.assertMsg (missingBackupSources == []) "services whose data the example should back up, but doesn't: ${toString missingBackupSources}";
+    assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}"; ''
       import json
+      import shlex
 
       sites = json.loads('${builtins.toJSON sites}')
       proxied_sites = set(json.loads('${builtins.toJSON expectedProxiedSites}'))
@@ -259,5 +292,250 @@ in
               for c in containers:
                   print_failures(f"-M {c}")
           assert not failures, f"sites without a working backend: {failures}"
+
+      # Puts data into each backed-up service, backs it up, and then does what reinstalling the
+      # server would: deletes the data and starts the services afresh, so that they make new, empty
+      # data of their own. Restoring must replace that with what was backed up.
+      with subtest("a restore brings back what was backed up"):
+          sqlite = "${pkgs.sqlite}/bin/sqlite3"
+          gitea_data = "/preserve/gitea/data"
+          gitea_api = "http://192.168.100.3:${toString s.gitea-container.port}/api/v1"
+          miniflux_api = "http://admin:miniflux-placeholder@192.168.100.9:${toString s.miniflux-container.port}/v1"
+          woodpecker_data = "/var/lib/private/woodpecker-server"
+          woodpecker_db = f"{woodpecker_data}/woodpecker.sqlite"
+          units = ["container@gitea", "container@miniflux", "container@radicale", "container@syncthing", "woodpecker-server", "woodpecker-agent-docker-agent"]
+          markers = ["/preserve/radicale/data/backup-check", "/preserve/syncthing/backup-check"]
+          created_after_backup = "/preserve/radicale/data/created-after-backup"
+          restic = "backup-restic"
+          unfinished_restore = "/var/lib/backup-restore-unfinished"
+
+          def gitea_user_exists() -> bool:
+              status = server.succeed(f"curl --silent --output /dev/null --write-out '%{{http_code}}' {gitea_api}/users/backup-check")
+              assert status in ("200", "404"), f"Gitea answered {status} for a user"
+              return status == "200"
+
+          def miniflux_tables() -> list[str]:
+              return server.succeed(
+                  "runuser -u postgres -- psql --tuples-only --no-align --dbname=miniflux "
+                  + "--command='SELECT tablename FROM pg_tables'"
+              ).split()
+
+          def miniflux_categories() -> list[str]:
+              return [c["title"] for c in json.loads(server.succeed(f"curl --fail --silent {miniflux_api}/categories"))]
+
+          def woodpecker_tables() -> list[str]:
+              return server.succeed(f"{sqlite} {woodpecker_db} .tables").split()
+
+          def scratch_databases() -> list[str]:
+              return server.succeed(
+                  "runuser -u postgres -- psql --tuples-only --no-align "
+                  + "--command='SELECT datname FROM pg_database WHERE datname LIKE $$backup\\_%$$'"
+              ).split()
+
+          # Each unit's current run, which changes if it's stopped and started again. The agent
+          # restarts by itself in this network, so it's left out.
+          def invocations() -> dict[str, str]:
+              return {
+                  unit: server.succeed(f"systemctl show --property=InvocationID --value {unit}").strip()
+                  for unit in units
+                  if unit != "woodpecker-agent-docker-agent"
+              }
+
+          # A restore which refuses must leave the data as it was and the services running.
+          def assert_untouched() -> None:
+              server.succeed(f"test -e {created_after_backup}")
+              server.fail(f"test -e {unfinished_restore}")
+              assert "created_after_backup" in miniflux_tables(), "a refused restore replaced Miniflux's database"
+              assert scratch_databases() == [], f"a refused restore left databases behind: {scratch_databases()}"
+              # The agent can't reach the server in this network, so it's restarting rather than active.
+              for unit in units:
+                  if unit != "woodpecker-agent-docker-agent":
+                      server.require_unit_state(unit, "active")
+
+          def wait_for_services() -> None:
+              for unit in units:
+                  if unit == "woodpecker-agent-docker-agent":
+                      # It can't reach the server in this network, so it only ever restarts.
+                      server.wait_until_succeeds(f"systemctl show --property=ActiveState --value {unit} | grep -Ex 'active|activating'")
+                  else:
+                      server.wait_for_unit(unit)
+              server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
+              server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
+              server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
+
+          # The test runs every backup itself.
+          server.succeed("systemctl stop backup-data.timer")
+          wait_for_services()
+          server.succeed(
+              f"runuser -u gitea -- env HOME=/tmp GITEA_WORK_DIR={gitea_data} ${pkgs.gitea}/bin/gitea "
+              + f"--config {gitea_data}/custom/conf/app.ini admin user create --username backup-check "
+              + "--password backup-check-password --email backup-check@example.com --must-change-password=false"
+          )
+          server.succeed(f"curl --fail --silent {miniflux_api}/categories --json '{{\"title\": \"backup-check\"}}'")
+          server.succeed(f"{sqlite} {woodpecker_db} 'CREATE TABLE backup_check (x)'")
+          # A table owned by a role which the restore below first finds missing.
+          server.succeed(
+              "runuser -u postgres -- psql --set=ON_ERROR_STOP=1 --dbname=miniflux "
+              + "--command='CREATE ROLE backup_check_owner' "
+              + "--command='CREATE TABLE backup_check_owned (x int)' "
+              + "--command='ALTER TABLE backup_check_owned OWNER TO backup_check_owner'"
+          )
+          for marker in markers:
+              server.succeed(f"echo backup-check > {marker}")
+
+          def backup_refuses(reason: str) -> None:
+              server.fail("systemctl start backup-data.service")
+              server.succeed(
+                  "journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show --property=InvocationID --value backup-data.service) "
+                  + f"| grep -F {shlex.quote(reason)}"
+              )
+
+          # A missing repository isn't made afresh by a backup, but must be created first.
+          client.wait_for_unit("restic-rest-server.socket")
+          backup_refuses("create it with backup-restic init")
+          server.succeed(f"{restic} init")
+
+          server.succeed("runuser -u postgres -- psql --command='COMMENT ON DATABASE miniflux IS $$backup-check$$'")
+          backup_refuses("a comment or security labels of its own")
+          server.succeed("runuser -u postgres -- psql --command='COMMENT ON DATABASE miniflux IS NULL'")
+          # A restore makes a new database, which would have no connection limit.
+          server.succeed("runuser -u postgres -- psql --command='ALTER DATABASE miniflux CONNECTION LIMIT 50'")
+          backup_refuses("but restoring it would give")
+          server.succeed("runuser -u postgres -- psql --command='ALTER DATABASE miniflux CONNECTION LIMIT -1'")
+
+          backed_up_mtime = server.succeed(f"stat --format=%Y {markers[0]}").strip()
+          server.succeed("systemctl start backup-data.service")
+          # Without its complete tag, the snapshot mustn't be restored as the latest, nor by naming it.
+          # Changing a snapshot's tags gives it a new ID.
+          def latest_snapshot() -> str:
+              return json.loads(server.succeed(f"{restic} snapshots --json --tag ${s.backups.tag} latest"))[0]["id"]
+
+          server.succeed(f"{restic} tag --remove complete {latest_snapshot()}")
+          snapshot = latest_snapshot()
+          for target in ["", snapshot]:
+              refusal = server.fail(f"restore-backup {target} 2>&1")
+              assert "no complete snapshot" in refusal, refusal
+          server.succeed(f"{restic} tag --add complete {snapshot}")
+
+          # A newer snapshot of other paths, tagged as if it were complete, mustn't be restored as
+          # the latest, nor by naming it: it would empty the directories and put back nothing.
+          server.succeed(f"{restic} backup --tag ${s.backups.tag} --tag complete /etc/hostname")
+          other = json.loads(server.succeed(f"{restic} snapshots --json --path /etc/hostname latest"))[0]["id"]
+          refusal = server.fail(f"restore-backup {other} 2>&1")
+          assert "with its paths as configured now" in refusal, refusal
+
+          # As if a backup had been killed with the services stopped: the next one must start them.
+          server.succeed(f"systemctl stop {' '.join(units)}")
+          server.succeed(f"printf '%s\\n' {' '.join(units)} > /run/backups-stopped-units && touch /run/backups-in-progress")
+          server.succeed("systemctl start backup-data.service")
+          wait_for_services()
+
+          # A repository on the server itself isn't a backup.
+          repository = server.succeed("cat /run/secrets/backup_repository")
+          for local in ["/var/lib/local-repository", "rclone:/var/lib/local-repository"]:
+              server.succeed(f"echo {local} > /run/secrets/backup_repository")
+              backup_refuses("the repository must be on another machine")
+              server.fail("test -e /var/lib/local-repository")
+          server.succeed(f"printf %s {repository} > /run/secrets/backup_repository")
+
+          # While a backup or restore has stopped the services, or a restore didn't finish, nothing
+          # may start them.
+          server.succeed(f"systemctl stop {' '.join(units)}")
+          for fence in ["/run/backups-in-progress", unfinished_restore]:
+              server.succeed(f"touch {fence}")
+              for unit in units:
+                  server.fail(f"systemctl start {unit}")
+              server.succeed(f"rm {fence}")
+          server.succeed(f"find {gitea_data} /preserve/radicale/data /preserve/syncthing {woodpecker_data} -mindepth 1 -delete")
+          server.succeed("runuser -u postgres -- dropdb miniflux")
+          server.succeed("runuser -u postgres -- createdb --owner=miniflux miniflux")
+          server.succeed("runuser -u postgres -- dropuser backup_check_owner")
+          server.succeed(f"systemctl start {' '.join(units)}")
+          wait_for_services()
+          assert not gitea_user_exists(), "Gitea's user survived the deletion"
+          assert "backup-check" not in miniflux_categories(), "Miniflux's category survived the deletion"
+          assert "backup_check" not in woodpecker_tables(), "Woodpecker's table survived the deletion"
+
+          # What the services make after the backup must not survive the restore either, even a
+          # file with the same size and modification time as the one backed up.
+          server.succeed(f"echo new > {created_after_backup}")
+          server.succeed(f"echo BACKUP-CHECK > {markers[0]} && touch --date=@{backed_up_mtime} {markers[0]}")
+          server.succeed("runuser -u postgres -- psql --dbname=miniflux --command='CREATE TABLE created_after_backup (x int)'")
+          # New databases are made from template1 unless told otherwise.
+          server.succeed("runuser -u postgres -- psql --dbname=template1 --command='CREATE TABLE in_template (x int)'")
+
+          # These refusals come before the services need to stop, so they mustn't stop them.
+          before = invocations()
+          refusal = server.fail("restore-backup latest --dry-run 2>&1")
+          assert "usage: restore-backup" in refusal, refusal
+          assert_untouched()
+          assert invocations() == before, "a restore which refused its arguments restarted services"
+
+          # A dump which can't be restored here, for want of a role, must be found out before any
+          # files are replaced, and while the services are still running.
+          refusal = server.fail("restore-backup 2>&1")
+          assert 'role "backup_check_owner" does not exist' in refusal, refusal
+          assert_untouched()
+          assert invocations() == before, "a restore stopped services before restoring the dumps"
+          server.succeed("runuser -u postgres -- createuser backup_check_owner")
+
+          # A filesystem mounted inside a path would have its contents deleted.
+          server.succeed("mkdir /preserve/radicale/data/mounted && mount -t tmpfs none /preserve/radicale/data/mounted")
+          refusal = server.fail("restore-backup 2>&1")
+          assert "filesystems are mounted inside" in refusal, refusal
+          assert_untouched()
+          assert invocations() == before, "a restore stopped services before checking for mounts"
+          server.succeed("umount /preserve/radicale/data/mounted && rmdir /preserve/radicale/data/mounted")
+
+          # A session which survives Miniflux's stopping keeps its database from being replaced, and
+          # so nothing may be replaced.
+          server.succeed(
+              "systemd-run --unit=idle-session runuser -u postgres -- "
+              + "\"$(command -v psql)\" --dbname=miniflux --command='SELECT pg_sleep(3600)'"
+          )
+          server.wait_until_succeeds(
+              "systemctl is-active idle-session && runuser -u postgres -- psql --tuples-only --no-align "
+              + "--command=\"SELECT count(*) FROM pg_stat_activity WHERE datname = 'miniflux' AND query LIKE '%pg_sleep%'\" "
+              + "| grep -qx 1",
+              timeout=60,
+          )
+          refusal = server.fail("restore-backup 2>&1")
+          assert "no file was replaced" in refusal, refusal
+          assert_untouched()
+
+          # As if a restore had stopped the services and started replacing data, and then the
+          # server had rebooted: backups must refuse, and the services stay stopped until a restore
+          # finishes, even one which replaces no file.
+          server.succeed(f"systemctl stop {' '.join(units)} && touch {unfinished_restore}")
+          backup_refuses("a restore didn't finish")
+          refusal = server.fail("restore-backup 2>&1")
+          assert "no file was replaced" in refusal, refusal
+          server.succeed(f"test -e {unfinished_restore}")
+          for unit in units:
+              state = server.succeed(f"systemctl show --property=ActiveState --value {unit}").strip()
+              assert state in ("inactive", "failed"), f"{unit} is {state}"
+
+          # The session's server process doesn't notice its client is gone until pg_sleep ends.
+          server.succeed("systemctl stop idle-session")
+          server.succeed(
+              "runuser -u postgres -- psql "
+              + "--command=\"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'miniflux' AND query LIKE '%pg_sleep%'\""
+          )
+
+          # The restore which finishes starts every service.
+          server.succeed("restore-backup")
+
+          wait_for_services()
+          assert gitea_user_exists(), "Gitea's user wasn't restored"
+          assert "backup-check" in miniflux_categories(), f"Miniflux's category wasn't restored: {miniflux_categories()}"
+          assert "backup_check" in woodpecker_tables(), f"Woodpecker's table wasn't restored: {woodpecker_tables()}"
+          for marker in markers:
+              server.succeed(f"grep -qx backup-check {marker}")
+          server.fail(f"test -e {created_after_backup}")
+          assert "created_after_backup" not in miniflux_tables(), "Miniflux kept a table which the backup lacks"
+          assert "backup_check_owned" in miniflux_tables(), f"Miniflux's owned table wasn't restored: {miniflux_tables()}"
+          assert "in_template" not in miniflux_tables(), "the restored database has template1's table"
+          server.fail(f"test -e {unfinished_restore}")
+          assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
     '';
   })

@@ -120,6 +120,11 @@ in {
       wants = ["miniflux-db-password.service"];
     };
 
+    services.backups.sources.miniflux = {
+      postgresDatabases = ["miniflux"];
+      units = ["container@miniflux.service"];
+    };
+
     containers.miniflux = {
       autoStart = true;
       privateNetwork = true;
