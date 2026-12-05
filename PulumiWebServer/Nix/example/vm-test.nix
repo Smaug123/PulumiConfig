@@ -354,6 +354,8 @@ in
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
 
+          # The test runs every backup itself.
+          server.succeed("systemctl stop backup-data.timer")
           wait_for_services()
           server.succeed(
               f"runuser -u gitea -- env HOME=/tmp GITEA_WORK_DIR={gitea_data} ${pkgs.gitea}/bin/gitea "
@@ -387,6 +389,10 @@ in
           server.succeed("runuser -u postgres -- psql --command='COMMENT ON DATABASE miniflux IS $$backup-check$$'")
           backup_refuses("a comment or security labels of its own")
           server.succeed("runuser -u postgres -- psql --command='COMMENT ON DATABASE miniflux IS NULL'")
+          # A restore makes a new database, which would have no connection limit.
+          server.succeed("runuser -u postgres -- psql --command='ALTER DATABASE miniflux CONNECTION LIMIT 50'")
+          backup_refuses("but restoring it would give")
+          server.succeed("runuser -u postgres -- psql --command='ALTER DATABASE miniflux CONNECTION LIMIT -1'")
 
           backed_up_mtime = server.succeed(f"stat --format=%Y {markers[0]}").strip()
           server.succeed("systemctl start backup-data.service")
@@ -401,6 +407,13 @@ in
               refusal = server.fail(f"restore-backup {target} 2>&1")
               assert "no complete snapshot" in refusal, refusal
           server.succeed(f"{restic} tag --add complete {snapshot}")
+
+          # A newer snapshot of other paths, tagged as if it were complete, mustn't be restored as
+          # the latest, nor by naming it: it would empty the directories and put back nothing.
+          server.succeed(f"{restic} backup --tag ${s.backups.tag} --tag complete /etc/hostname")
+          other = json.loads(server.succeed(f"{restic} snapshots --json --path /etc/hostname latest"))[0]["id"]
+          refusal = server.fail(f"restore-backup {other} 2>&1")
+          assert "with its paths as configured now" in refusal, refusal
 
           # As if a backup had been killed with the services stopped: the next one must start them.
           server.succeed(f"systemctl stop {' '.join(units)}")

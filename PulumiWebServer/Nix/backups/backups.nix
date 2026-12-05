@@ -44,8 +44,7 @@
   inProgress = "/run/backups-in-progress";
   # The units which a backup or restore stopped and will start again, kept in case it's killed.
   stoppedUnits = "/run/backups-stopped-units";
-  # Exists while a restore is replacing data, and after one which didn't finish. It lists the old
-  # databases which the restore replaced, which the restore which finishes drops.
+  # Exists while a restore is replacing data, and after one which didn't finish.
   unfinishedRestore = "/var/lib/backup-restore-unfinished";
 
   overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
@@ -57,8 +56,9 @@
   });
   duplicates = lib.unique (lib.filter (path: lib.count (p: p == path) paths > 1) paths);
   inWorkingDirectories = lib.filter (path: overlaps path staging || overlaps path restoring || overlaps path unfinishedRestore) paths;
-  # A restore renames databases while connected to postgres, and creates them from template0.
-  reservedDatabases = lib.filter (db: lib.elem db ["postgres" "template0" "template1"]) postgresDatabases;
+  # A restore renames databases while connected to postgres, and creates them from template0. The
+  # scripts' own databases are named backup_..., and any left over are dropped.
+  reservedDatabases = lib.filter (db: lib.elem db ["postgres" "template0" "template1"] || lib.hasPrefix "backup_" db) postgresDatabases;
 
   secrets = config.services.json-secrets.secretsDir;
   postgres = config.services.postgresql.package;
@@ -119,6 +119,17 @@
       psql_value() {
         as_postgres psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"
       }
+
+      # Drops the databases whose names start with $1, which earlier runs may have left.
+      drop_leftovers() {
+        leftovers=$(psql_value --set=prefix="$1" <<'EOF'
+      SELECT datname FROM pg_database WHERE starts_with(datname, :'prefix');
+      EOF
+        )
+        for db in $leftovers; do
+          as_postgres dropdb "$db"
+        done
+      }
     ''
     + ''
       paths=(${lib.escapeShellArgs paths})
@@ -133,10 +144,6 @@
 
       units=(${lib.escapeShellArgs units})
       running=()
-      # A run which was killed while the units were stopped left a list of those to start again.
-      if [ -e ${stoppedUnits} ]; then
-        mapfile -t running < ${stoppedUnits}
-      fi
 
       # Stops every unit, after noting which were running, so that only those are started again.
       stop_units() {
@@ -168,6 +175,17 @@
         fi
         rm -f ${stoppedUnits}
       }
+
+      # A run which was killed while the units were stopped left a list of those to start again.
+      # Unless a restore had started replacing their data, they're started before anything which
+      # could fail.
+      if [ -e ${stoppedUnits} ]; then
+        mapfile -t running < ${stoppedUnits}
+        if [ ! -e ${unfinishedRestore} ]; then
+          start_units
+          running=()
+        fi
+      fi
     '';
 
   runtimeInputs = [pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.util-linux pkgs.systemd pkgs.jq] ++ lib.optional usesPostgres postgres;
@@ -209,6 +227,17 @@
           fi
         done
       ''
+      + lib.optionalString usesPostgres ''
+        # A restore puts each dump in a new database made from template0, so a database must have
+        # the properties which such a database has.
+        drop_leftovers backup_probe_
+        as_postgres createdb --template=template0 "backup_probe_$$"
+        restorable=$(psql_value --set=db="backup_probe_$$" <<'EOF'
+        ${propertiesQuery}
+        EOF
+        )
+        as_postgres dropdb "backup_probe_$$"
+      ''
       + lib.concatMapStrings (db: ''
         # A dump restored into a new database brings back the database's contents, but not what's
         # set on the database itself.
@@ -222,6 +251,13 @@
         )
         if [ "$plain" != t ]; then
           fail "database ${db} doesn't exist, or has settings, permissions, a comment or security labels of its own, which restoring wouldn't bring back"
+        fi
+        properties=$(psql_value --set=db=${db} <<'EOF'
+        ${propertiesQuery}
+        EOF
+        )
+        if [ "$properties" != "$restorable" ]; then
+          fail "database ${db} has the properties $properties, but restoring it would give $restorable"
         fi
       '')
       postgresDatabases
@@ -284,7 +320,7 @@
         # can be from any host, but must be complete.
         target=''${1:-latest}
         if [ "$target" = latest ]; then
-          filters=(--host "$(uname -n)" --tag "${cfg.tag},complete")
+          filters=(--host "$(uname -n)" --tag "${cfg.tag},complete" ${lib.concatMapStringsSep " " (path: "--path ${path}") snapshotPaths})
           # restic fails, rather than listing nothing, when there's no latest snapshot.
           if [ "$(restic snapshots --json "''${filters[@]}" | jq length)" -eq 0 ]; then
             fail "no complete snapshot of this server's data matches latest"
@@ -295,12 +331,15 @@
         else
           fail "$usage"
         fi
-        # restic ignores tag filters when given a snapshot's ID, so the tags are checked here.
-        snapshot=$(restic snapshots --json "''${selection[@]}" | jq --raw-output '
+        # restic ignores filters when given a snapshot's ID, so the tags are checked here, and the
+        # paths too: restoring a snapshot of other paths could empty a directory and put back only
+        # part of it.
+        snapshot=$(restic snapshots --json "''${selection[@]}" | jq --raw-output --argjson paths ${lib.escapeShellArg (builtins.toJSON snapshotPaths)} '
           if length == 1 and (.[0].tags // [] | index("${cfg.tag}") and index("complete"))
+            and (.[0].paths | sort) == ($paths | sort)
           then .[0].id else empty end')
         if [ -z "$snapshot" ]; then
-          fail "no complete snapshot of this server's data matches $target"
+          fail "no complete snapshot of this server's data, with its paths as configured now, matches $target"
         fi
 
         # After a restore which didn't finish, no unit is running, but all of them should be once
@@ -357,7 +396,8 @@
       + lib.optionalString usesPostgres ''
         # The new databases' names come from this run alone, and createdb fails if one is taken.
         # They're made from template0, which nothing adds to, so that they have only what the
-        # dumps have.
+        # dumps have. Any which a killed restore left are dropped.
+        drop_leftovers backup_restoring_
         suffix="$(date +%s)_$$"
       ''
       + lib.concatImapStrings (i: db: ''
@@ -396,8 +436,6 @@
       + lib.optionalString usesPostgres ''
         # The new databases replace the old ones in a single transaction, before any file is
         # replaced, so that if any old database is still in use, nothing is replaced.
-        printf '%s\n' ${lib.concatImapStringsSep " " (i: _: "\"${oldDatabase i}\"") postgresDatabases} >> ${unfinishedRestore}
-        sync ${unfinishedRestore}
         if ! as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 ${lib.concatImapStringsSep " " (i: db: "--set=db${toString i}=${db} --set=new${toString i}=\"${newDatabase i}\" --set=old${toString i}=\"${oldDatabase i}\"")
           postgresDatabases} <<'EOF'
         BEGIN;
@@ -430,18 +468,12 @@
         done
         # The restored data must be on disk before the mark goes.
         sync
-      ''
-      + lib.optionalString usesPostgres ''
-        mapfile -t replaced < ${unfinishedRestore}
-      ''
-      + ''
         rm ${unfinishedRestore}
         start_units
       ''
       + lib.optionalString usesPostgres ''
-        for db in "''${replaced[@]}"; do
-          as_postgres dropdb --if-exists "$db"
-        done
+        # The old databases, including any which earlier restores replaced but didn't drop.
+        drop_leftovers backup_replaced_
       '';
   };
 in {
@@ -511,7 +543,7 @@ in {
       }
       {
         assertion = reservedDatabases == [];
-        message = "services.backups.sources: PostgreSQL's own databases can't be restored: ${toString reservedDatabases}";
+        message = "services.backups.sources: PostgreSQL's own databases, and those named backup_..., can't be restored: ${toString reservedDatabases}";
       }
       {
         assertion = cfg.tag != "complete";
@@ -528,8 +560,8 @@ in {
           description = "Back up the services' data with restic";
           # A backup which the timer catches up on at boot waits for the units to start, so that it
           # doesn't find them stopped and leave them so. Being after them doesn't start them.
-          after = ["json-secrets.service" "network-online.target"] ++ units;
-          wants = ["json-secrets.service" "network-online.target"];
+          after = ["json-secrets.service" "network-online.target"] ++ lib.optional usesPostgres "postgresql.target" ++ units;
+          wants = ["json-secrets.service" "network-online.target"] ++ lib.optional usesPostgres "postgresql.target";
           # A deploy which changes the backup shouldn't run one.
           restartIfChanged = false;
           serviceConfig = {
