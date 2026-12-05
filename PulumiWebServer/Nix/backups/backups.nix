@@ -78,12 +78,13 @@
   # server's own disks would be lost with them, and a restore could replace it with the older copy
   # of it in a snapshot, so the repository must have the prefix of a remote backend. (rclone's can
   # also name a local directory.)
-  resticFunction = ''
+  failFunction = ''
     fail() {
       echo "$(basename "$0"): $*" >&2
       exit 1
     }
-
+  '';
+  resticFunction = ''
     case "$(cat ${secrets}/backup_repository)" in
       azure:* | b2:* | gs:* | rest:* | s3:* | sftp:* | swift:*) ;;
       *) fail "the repository must be on another machine, with a prefix such as s3: or rest:" ;;
@@ -106,58 +107,29 @@
   # Shared by the backup and restore scripts: the lock which keeps them from interleaving, and the
   # checks and unit handling which both need.
   common =
-    resticFunction
+    failFunction
     + ''
       exec 9>/run/backups.lock
       flock 9
-    ''
-    + lib.optionalString usesPostgres ''
-      as_postgres() {
-        runuser -u postgres -- env -i PATH=${postgres}/bin "$@"
-      }
-
-      psql_value() {
-        as_postgres psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"
-      }
-
-      # Drops the databases whose names start with $1, which earlier runs may have left.
-      drop_leftovers() {
-        leftovers=$(psql_value --set=prefix="$1" <<'EOF'
-      SELECT datname FROM pg_database WHERE starts_with(datname, :'prefix');
-      EOF
-        )
-        for db in $leftovers; do
-          as_postgres dropdb "$db"
-        done
-      }
-    ''
-    + ''
-      paths=(${lib.escapeShellArgs paths})
-
-      # Each path must be its own canonical name, so that no symlink makes it alias another
-      # directory, or hides a filesystem mounted inside it from the check before restoring.
-      for path in "''${paths[@]}"; do
-        if [ "$(realpath --canonicalize-missing "$path")" != "$path" ]; then
-          fail "$path isn't a canonical path"
-        fi
-      done
 
       units=(${lib.escapeShellArgs units})
       running=()
 
       # Stops every unit, after noting which were running, so that only those are started again.
+      # The list is written before the units are fenced, so that a run which is killed leaves it.
       stop_units() {
-        touch ${inProgress}
-        if [ ''${#units[@]} -eq 0 ]; then
-          return
-        fi
         for unit in "''${units[@]}"; do
           case "$(systemctl show --property=ActiveState --value "$unit")" in
             active | activating | reloading) running+=("$unit") ;;
           esac
         done
+        : > ${stoppedUnits}
         if [ ''${#running[@]} -gt 0 ]; then
           printf '%s\n' "''${running[@]}" > ${stoppedUnits}
+        fi
+        touch ${inProgress}
+        if [ ''${#units[@]} -eq 0 ]; then
+          return
         fi
         systemctl stop "''${units[@]}"
         for unit in "''${units[@]}"; do
@@ -181,11 +153,47 @@
       # could fail.
       if [ -e ${stoppedUnits} ]; then
         mapfile -t running < ${stoppedUnits}
-        if [ ! -e ${unfinishedRestore} ]; then
-          start_units
-          running=()
-        fi
       fi
+      if [ ! -e ${unfinishedRestore} ]; then
+        start_units
+        running=()
+      fi
+    ''
+    + resticFunction
+    + lib.optionalString usesPostgres ''
+      as_postgres() {
+        runuser -u postgres -- env -i PATH=${postgres}/bin "$@"
+      }
+
+      psql_value() {
+        as_postgres psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"
+      }
+
+      # Drops the databases which earlier runs may have left, whose names are $1 followed by the
+      # numbers which those runs added.
+      drop_leftovers() {
+        leftovers=$(psql_value --set=pattern="^$1[0-9]+(_[0-9]+)*$" <<'EOF'
+      SELECT datname FROM pg_database WHERE datname ~ :'pattern';
+      EOF
+        )
+        for db in $leftovers; do
+          as_postgres dropdb "$db"
+        done
+      }
+    ''
+    + ''
+      paths=(${lib.escapeShellArgs paths})
+
+      # Each path must be its own canonical name, so that no symlink makes it alias another
+      # directory, or hides a filesystem mounted inside it from the check before restoring.
+      check_paths() {
+        for path in "''${paths[@]}"; do
+          if [ "$(realpath --canonicalize-missing "$path")" != "$path" ]; then
+            fail "$path isn't a canonical path"
+          fi
+        done
+      }
+      check_paths
     '';
 
   runtimeInputs = [pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.util-linux pkgs.systemd pkgs.jq] ++ lib.optional usesPostgres postgres;
@@ -199,7 +207,8 @@
     name = "backup-restic";
     runtimeInputs = [pkgs.coreutils];
     text =
-      resticFunction
+      failFunction
+      + resticFunction
       + ''
         restic "$@"
       '';
@@ -320,7 +329,7 @@
         # can be from any host, but must be complete.
         target=''${1:-latest}
         if [ "$target" = latest ]; then
-          filters=(--host "$(uname -n)" --tag "${cfg.tag},complete" ${lib.concatMapStringsSep " " (path: "--path ${path}") snapshotPaths})
+          filters=(--host "$(uname -n)" --tag "${cfg.tag},complete" ${lib.concatMapStringsSep " " (path: "--path ${lib.escapeShellArg path}") snapshotPaths})
           # restic fails, rather than listing nothing, when there's no latest snapshot.
           if [ "$(restic snapshots --json "''${filters[@]}" | jq length)" -eq 0 ]; then
             fail "no complete snapshot of this server's data matches latest"
@@ -427,7 +436,8 @@
         if [ -n "$resuming" ]; then
           running=("''${units[@]}")
         fi
-        # Something may have been mounted since the check before.
+        # Something may have been mounted, or a path replaced by a symlink, since the checks before.
+        check_paths
         check_mounts
         # The mark must be on disk before anything is replaced.
         touch ${unfinishedRestore}
@@ -469,6 +479,7 @@
         # The restored data must be on disk before the mark goes.
         sync
         rm ${unfinishedRestore}
+        sync ${dirOf unfinishedRestore}
         start_units
       ''
       + lib.optionalString usesPostgres ''
@@ -527,6 +538,10 @@ in {
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = snapshotPaths != [];
+        message = "services.backups: no source declares any paths or PostgreSQL databases to back up";
+      }
       {
         assertion = overlapping == [];
         message = "services.backups.sources: restoring empties each path, so none may contain another: ${
