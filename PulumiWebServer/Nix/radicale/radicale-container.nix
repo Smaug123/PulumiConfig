@@ -53,6 +53,11 @@ in {
       "Z ${filesystem_folder} - radicale radicale -"
     ];
 
+    services.backups.sources.radicale = {
+      paths = [filesystem_folder];
+      units = ["container@radicale.service"];
+    };
+
     containers.radicale = {
       autoStart = true;
       privateNetwork = true;

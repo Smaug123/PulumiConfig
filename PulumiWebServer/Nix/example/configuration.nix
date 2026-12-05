@@ -66,6 +66,7 @@ in {
   services.onatrain-container.domain = userConfig.domain;
 
   services.json-secrets.enable = true;
+  services.backups.enable = true;
 
   services.public-dns.enable = true;
   services.public-dns.zone = userConfig.domain;

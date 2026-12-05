@@ -34,6 +34,9 @@
     robocop.target_github_user_id = "1";
     # Miniflux reads this as an environment file.
     miniflux.admin_password = "ADMIN_USERNAME=admin\nADMIN_PASSWORD=miniflux-placeholder\n";
+    # A repository on the server's own disk, which needs no credentials.
+    backup.repository = "/var/lib/backup-test-repository";
+    backup.environment = "";
   };
   # An override for a key which secrets.json lacks would hide that it's missing.
   unknownOverrides = lib.concatLists (lib.mapAttrsToList (service: keys:
@@ -81,6 +84,27 @@ in
     # configuration under test.
     expectedContainers = ["gitea" "grafana" "miniflux" "onatrain" "prometheus" "puregym" "radicale" "robocop" "syncthing"];
     missingContainers = builtins.filter (c: !(builtins.elem c containers)) expectedContainers;
+
+    # The services whose data the example backs up, and the data which a writable bind mount gives a
+    # container but which isn't worth restoring. Every other writable bind mount must be backed up,
+    # so that a service which starts keeping data somewhere new can't be left out of the backups
+    # unnoticed.
+    expectedBackupSources = ["gitea" "miniflux" "radicale" "syncthing" "woodpecker"];
+    missingBackupSources = builtins.filter (name: !(s.backups.sources ? ${name})) expectedBackupSources;
+    notBackedUp = [
+      # Metrics, and Grafana's sessions and preferences: its dashboards are in the configuration.
+      "/preserve/prometheus"
+      "/preserve/grafana"
+      # PureGym's sign-in token, which it fetches again.
+      "/run/puregym"
+    ];
+    backedUp = lib.concatMap (source: source.paths) (lib.attrValues s.backups.sources);
+    writableMounts = lib.concatMap (container:
+      lib.mapAttrsToList (mountPoint: mount:
+        if mount.hostPath != null
+        then mount.hostPath
+        else mountPoint) (lib.filterAttrs (_: mount: !mount.isReadOnly) container.bindMounts)) (lib.attrValues cfg.containers);
+    unbackedMounts = builtins.filter (path: !(builtins.elem path (backedUp ++ notBackedUp))) writableMounts;
 
     # localhost serves nginx's status page to Prometheus, and isn't a site.
     sites = builtins.filter (name: name != "localhost") virtualHosts;
@@ -161,7 +185,9 @@ in
 
     testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}";
     assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}";
-    assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}"; ''
+    assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}";
+    assert lib.assertMsg (missingBackupSources == []) "services whose data the example should back up, but doesn't: ${toString missingBackupSources}";
+    assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}"; ''
       import json
 
       sites = json.loads('${builtins.toJSON sites}')
@@ -259,5 +285,68 @@ in
               for c in containers:
                   print_failures(f"-M {c}")
           assert not failures, f"sites without a working backend: {failures}"
+
+      # Puts data into each backed-up service, backs it up, and then does what reinstalling the
+      # server would: deletes the data and starts the services afresh, so that they make new, empty
+      # data of their own. Restoring must replace that with what was backed up.
+      with subtest("a restore brings back what was backed up"):
+          sqlite = "${pkgs.sqlite}/bin/sqlite3"
+          gitea_data = "/preserve/gitea/data"
+          gitea_api = "http://192.168.100.3:${toString s.gitea-container.port}/api/v1"
+          miniflux_api = "http://admin:miniflux-placeholder@192.168.100.9:${toString s.miniflux-container.port}/v1"
+          woodpecker_data = "/var/lib/private/woodpecker-server"
+          woodpecker_db = f"{woodpecker_data}/woodpecker.sqlite"
+          units = ["container@gitea", "container@miniflux", "container@radicale", "container@syncthing", "woodpecker-server", "woodpecker-agent-docker-agent"]
+          markers = ["/preserve/radicale/data/backup-check", "/preserve/syncthing/backup-check"]
+
+          def gitea_user_exists() -> bool:
+              status = server.succeed(f"curl --silent --output /dev/null --write-out '%{{http_code}}' {gitea_api}/users/backup-check")
+              assert status in ("200", "404"), f"Gitea answered {status} for a user"
+              return status == "200"
+
+          def miniflux_categories() -> list[str]:
+              return [c["title"] for c in json.loads(server.succeed(f"curl --fail --silent {miniflux_api}/categories"))]
+
+          def woodpecker_tables() -> list[str]:
+              return server.succeed(f"{sqlite} {woodpecker_db} .tables").split()
+
+          def wait_for_services() -> None:
+              for unit in units:
+                  server.wait_for_unit(unit)
+              server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
+              server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
+              server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
+
+          wait_for_services()
+          server.succeed(
+              f"runuser -u gitea -- env HOME=/tmp GITEA_WORK_DIR={gitea_data} ${pkgs.gitea}/bin/gitea "
+              + f"--config {gitea_data}/custom/conf/app.ini admin user create --username backup-check "
+              + "--password backup-check-password --email backup-check@example.com --must-change-password=false"
+          )
+          server.succeed(f"curl --fail --silent {miniflux_api}/categories --json '{{\"title\": \"backup-check\"}}'")
+          server.succeed(f"{sqlite} {woodpecker_db} 'CREATE TABLE backup_check (x)'")
+          for marker in markers:
+              server.succeed(f"echo backup-check > {marker}")
+
+          server.succeed("systemctl start restic-backups-data.service")
+
+          server.succeed(f"systemctl stop {' '.join(units)}")
+          server.succeed(f"find {gitea_data} /preserve/radicale/data /preserve/syncthing {woodpecker_data} -mindepth 1 -delete")
+          server.succeed("runuser -u postgres -- dropdb miniflux")
+          server.succeed("runuser -u postgres -- createdb --owner=miniflux miniflux")
+          server.succeed(f"systemctl start {' '.join(units)}")
+          wait_for_services()
+          assert not gitea_user_exists(), "Gitea's user survived the deletion"
+          assert "backup-check" not in miniflux_categories(), "Miniflux's category survived the deletion"
+          assert "backup_check" not in woodpecker_tables(), "Woodpecker's table survived the deletion"
+
+          server.succeed("restore-backup")
+
+          wait_for_services()
+          assert gitea_user_exists(), "Gitea's user wasn't restored"
+          assert "backup-check" in miniflux_categories(), f"Miniflux's category wasn't restored: {miniflux_categories()}"
+          assert "backup_check" in woodpecker_tables(), f"Woodpecker's table wasn't restored: {woodpecker_tables()}"
+          for marker in markers:
+              server.succeed(f"grep -qx backup-check {marker}")
     '';
   })

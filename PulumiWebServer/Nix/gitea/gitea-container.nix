@@ -62,6 +62,12 @@ in {
       "Z ${dataDir} - gitea gitea -"
     ];
 
+    services.backups.sources.gitea = {
+      paths = [dataDir];
+      sqliteDatabases = ["${dataDir}/gitea.db"];
+      units = ["container@gitea.service"];
+    };
+
     containers.gitea = {
       autoStart = true;
       privateNetwork = true;
