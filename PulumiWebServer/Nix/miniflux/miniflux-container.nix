@@ -101,11 +101,14 @@ in {
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        User = "postgres";
+        # Only root and the miniflux group can read the secret, so systemd reads it for us.
+        LoadCredential = "db_password:/run/secrets/miniflux_db_password";
       };
       # Without ON_ERROR_STOP, psql exits 0 even when the ALTER USER fails.
       script = ''
-                ${pkgs.sudo}/bin/sudo -u postgres ${pkgs.postgresql}/bin/psql -v ON_ERROR_STOP=1 <<'EOF'
-        \set password `cat /run/secrets/miniflux_db_password`
+                ${pkgs.postgresql}/bin/psql -v ON_ERROR_STOP=1 <<'EOF'
+        \set password `cat "$CREDENTIALS_DIRECTORY/db_password"`
         ALTER USER miniflux WITH PASSWORD :'password';
         EOF
       '';
