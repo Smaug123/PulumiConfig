@@ -332,7 +332,16 @@ in
                   + "--command='SELECT datname FROM pg_database WHERE datname LIKE $$backup\\_%$$'"
               ).split()
 
-          # A restore which refuses must do so before stopping or replacing anything.
+          # Each unit's current run, which changes if it's stopped and started again. The agent
+          # restarts by itself in this network, so it's left out.
+          def invocations() -> dict[str, str]:
+              return {
+                  unit: server.succeed(f"systemctl show --property=InvocationID --value {unit}").strip()
+                  for unit in units
+                  if unit != "woodpecker-agent-docker-agent"
+              }
+
+          # A restore which refuses must leave the data as it was and the services running.
           def assert_untouched() -> None:
               server.succeed(f"test -e {created_after_backup}")
               server.fail(f"test -e {unfinished_restore}")
@@ -455,15 +464,19 @@ in
           # New databases are made from template1 unless told otherwise.
           server.succeed("runuser -u postgres -- psql --dbname=template1 --command='CREATE TABLE in_template (x int)'")
 
+          # These refusals come before the services need to stop, so they mustn't stop them.
+          before = invocations()
           refusal = server.fail("restore-backup latest --dry-run 2>&1")
           assert "usage: restore-backup" in refusal, refusal
           assert_untouched()
+          assert invocations() == before, "a restore which refused its arguments restarted services"
 
           # A dump which can't be restored here, for want of a role, must be found out before any
-          # files are replaced.
+          # files are replaced, and while the services are still running.
           refusal = server.fail("restore-backup 2>&1")
           assert 'role "backup_check_owner" does not exist' in refusal, refusal
           assert_untouched()
+          assert invocations() == before, "a restore stopped services before restoring the dumps"
           server.succeed("runuser -u postgres -- createuser backup_check_owner")
 
           # A filesystem mounted inside a path would have its contents deleted.
@@ -471,6 +484,7 @@ in
           refusal = server.fail("restore-backup 2>&1")
           assert "filesystems are mounted inside" in refusal, refusal
           assert_untouched()
+          assert invocations() == before, "a restore stopped services before checking for mounts"
           server.succeed("umount /preserve/radicale/data/mounted && rmdir /preserve/radicale/data/mounted")
 
           # A session which survives Miniflux's stopping keeps its database from being replaced, and
