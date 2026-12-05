@@ -74,6 +74,13 @@
         ./example/configuration.nix
       ];
     };
+
+    # Runs the example server in a VM. It needs KVM: under software emulation the containers take
+    # longer to start than systemd allows them.
+    checks.x86_64-linux.example-vm = import ./example/vm-test.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      modules = [self.nixosModules.default ./example/configuration.nix];
+    };
     nix.registry.nixpkgs.flake = nixpkgs;
   };
 }
