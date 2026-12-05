@@ -66,15 +66,13 @@ def decrypt_secrets(
 def deploy_secret(
     filepath: Path, value: str, uid: int, gid: int, mode: int = 0o440
 ) -> None:
-    # Create file with restrictive permissions first
+    # The mode passed to open applies only to a new file, so an existing file gets its owner and
+    # mode before the value is written, in case it was readable by others.
     fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
-    try:
-        os.write(fd, value.encode())
-    finally:
-        os.close(fd)
-    # Set ownership and permissions explicitly (not affected by umask)
-    os.chown(filepath, uid, gid)
-    os.chmod(filepath, mode)
+    with os.fdopen(fd, "wb") as f:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        f.write(value.encode())
 
 
 def main() -> int:
