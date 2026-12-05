@@ -66,8 +66,8 @@ def decrypt_secrets(
 def deploy_secret(
     filepath: Path, value: str, uid: int, gid: int, mode: int = 0o440
 ) -> None:
-    # The mode passed to open applies only to a new file, so an existing file gets its owner and
-    # mode before the value is written, in case it was readable by others.
+    # open's mode applies only to a new file, so an existing file gets its
+    # owner and mode before the value is written, in case others could read it.
     fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
     with os.fdopen(fd, "wb") as f:
         os.fchown(fd, uid, gid)
