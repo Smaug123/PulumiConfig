@@ -55,6 +55,8 @@ jobs:
         uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Evaluate the example server
         run: nix eval --raw ./PulumiWebServer/Nix#nixosConfigurations.example.config.system.build.toplevel.drvPath
+      - name: Evaluate a server which backs up files but has no PostgreSQL
+        run: nix eval --raw ./PulumiWebServer/Nix#checks.x86_64-linux.backups-without-postgres.drvPath
 
   nix-vm-test:
     name: Run the example NixOS configuration in a VM

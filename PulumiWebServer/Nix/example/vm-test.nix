@@ -321,6 +321,22 @@ in
           def woodpecker_tables() -> list[str]:
               return server.succeed(f"{sqlite} {woodpecker_db} .tables").split()
 
+          def scratch_databases() -> list[str]:
+              return server.succeed(
+                  "runuser -u postgres -- psql --tuples-only --no-align "
+                  + "--command='SELECT datname FROM pg_database WHERE datname LIKE $$backup\\_%$$'"
+              ).split()
+
+          # A restore which refuses must do so before stopping or replacing anything.
+          def assert_untouched() -> None:
+              server.succeed(f"test -e {created_after_backup}")
+              assert "created_after_backup" in miniflux_tables(), "a refused restore replaced Miniflux's database"
+              assert scratch_databases() == [], f"a refused restore left databases behind: {scratch_databases()}"
+              # The agent can't reach the server in this network, so it's restarting rather than active.
+              for unit in units:
+                  if unit != "woodpecker-agent-docker-agent":
+                      server.require_unit_state(unit, "active")
+
           def wait_for_services() -> None:
               for unit in units:
                   server.wait_for_unit(unit)
@@ -336,21 +352,49 @@ in
           )
           server.succeed(f"curl --fail --silent {miniflux_api}/categories --json '{{\"title\": \"backup-check\"}}'")
           server.succeed(f"{sqlite} {woodpecker_db} 'CREATE TABLE backup_check (x)'")
+          # A table owned by a role which the restore below first finds missing.
+          server.succeed(
+              "runuser -u postgres -- psql --set=ON_ERROR_STOP=1 --dbname=miniflux "
+              + "--command='CREATE ROLE backup_check_owner' "
+              + "--command='CREATE TABLE backup_check_owned (x int)' "
+              + "--command='ALTER TABLE backup_check_owned OWNER TO backup_check_owner'"
+          )
           for marker in markers:
               server.succeed(f"echo backup-check > {marker}")
 
           backed_up_mtime = server.succeed(f"stat --format=%Y {markers[0]}").strip()
           server.succeed("systemctl start backup-data.service")
-          # A snapshot which isn't tagged complete, and is the latest, mustn't be what's restored,
-          # nor be restorable by naming it.
-          server.succeed(f"{restic} backup /etc/hostname")
-          incomplete = json.loads(server.succeed(f"{restic} snapshots --json latest"))[0]["id"]
-          server.fail(f"restore-backup {incomplete}")
+          # Without its complete tag, the snapshot mustn't be restored as the latest, nor by naming it.
+          # Changing a snapshot's tags gives it a new ID.
+          def latest_snapshot() -> str:
+              return json.loads(server.succeed(f"{restic} snapshots --json --tag ${s.backups.tag} latest"))[0]["id"]
 
+          server.succeed(f"{restic} tag --remove complete {latest_snapshot()}")
+          snapshot = latest_snapshot()
+          for target in ["", snapshot]:
+              refusal = server.fail(f"restore-backup {target} 2>&1")
+              assert "no complete snapshot" in refusal, refusal
+          server.succeed(f"{restic} tag --add complete {snapshot}")
+
+          # A local repository inside a backed-up directory would be replaced by an older copy of
+          # itself on restoring, so backing up must refuse to use it.
+          repository = server.succeed("cat /run/secrets/backup_repository")
+          server.succeed("echo /preserve/radicale/data/repository > /run/secrets/backup_repository")
+          server.fail("systemctl start backup-data.service")
+          server.succeed("journalctl --unit=backup-data.service | grep -F 'the repository /preserve/radicale/data/repository overlaps'")
+          server.fail("test -e /preserve/radicale/data/repository")
+          server.succeed(f"printf %s {repository} > /run/secrets/backup_repository")
+
+          # While a backup or restore has stopped the services, nothing may start them.
           server.succeed(f"systemctl stop {' '.join(units)}")
+          server.succeed("touch /run/backups-in-progress")
+          for unit in units:
+              server.fail(f"systemctl start {unit}")
+          server.succeed("rm /run/backups-in-progress")
           server.succeed(f"find {gitea_data} /preserve/radicale/data /preserve/syncthing {woodpecker_data} -mindepth 1 -delete")
           server.succeed("runuser -u postgres -- dropdb miniflux")
           server.succeed("runuser -u postgres -- createdb --owner=miniflux miniflux")
+          server.succeed("runuser -u postgres -- dropuser backup_check_owner")
           server.succeed(f"systemctl start {' '.join(units)}")
           wait_for_services()
           assert not gitea_user_exists(), "Gitea's user survived the deletion"
@@ -363,15 +407,18 @@ in
           server.succeed(f"echo BACKUP-CHECK > {markers[0]} && touch --date=@{backed_up_mtime} {markers[0]}")
           server.succeed("runuser -u postgres -- psql --dbname=miniflux --command='CREATE TABLE created_after_backup (x int)'")
 
-          # A filesystem mounted inside a path would have its contents deleted, so restoring must
-          # refuse before stopping or replacing anything.
+          # A dump which can't be restored here, for want of a role, must be found out before any
+          # files are replaced.
+          refusal = server.fail("restore-backup 2>&1")
+          assert 'role "backup_check_owner" does not exist' in refusal, refusal
+          assert_untouched()
+          server.succeed("runuser -u postgres -- createuser backup_check_owner")
+
+          # A filesystem mounted inside a path would have its contents deleted.
           server.succeed("mkdir /preserve/radicale/data/mounted && mount -t tmpfs none /preserve/radicale/data/mounted")
-          server.fail("restore-backup")
-          server.succeed(f"test -e {created_after_backup}")
-          # The agent can't reach the server in this network, so it's restarting rather than active.
-          for unit in units:
-              if unit != "woodpecker-agent-docker-agent":
-                  server.require_unit_state(unit, "active")
+          refusal = server.fail("restore-backup 2>&1")
+          assert "filesystems are mounted inside" in refusal, refusal
+          assert_untouched()
           server.succeed("umount /preserve/radicale/data/mounted && rmdir /preserve/radicale/data/mounted")
 
           server.succeed("restore-backup")
@@ -384,5 +431,7 @@ in
               server.succeed(f"grep -qx backup-check {marker}")
           server.fail(f"test -e {created_after_backup}")
           assert "created_after_backup" not in miniflux_tables(), "Miniflux kept a table which the backup lacks"
+          assert "backup_check_owned" in miniflux_tables(), f"Miniflux's owned table wasn't restored: {miniflux_tables()}"
+          assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
     '';
   })
