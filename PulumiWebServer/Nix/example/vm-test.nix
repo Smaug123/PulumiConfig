@@ -339,9 +339,13 @@ in
           for marker in markers:
               server.succeed(f"echo backup-check > {marker}")
 
+          backed_up_mtime = server.succeed(f"stat --format=%Y {markers[0]}").strip()
           server.succeed("systemctl start backup-data.service")
-          # A snapshot which isn't tagged complete, and is the latest, mustn't be what's restored.
+          # A snapshot which isn't tagged complete, and is the latest, mustn't be what's restored,
+          # nor be restorable by naming it.
           server.succeed(f"{restic} backup /etc/hostname")
+          incomplete = json.loads(server.succeed(f"{restic} snapshots --json latest"))[0]["id"]
+          server.fail(f"restore-backup {incomplete}")
 
           server.succeed(f"systemctl stop {' '.join(units)}")
           server.succeed(f"find {gitea_data} /preserve/radicale/data /preserve/syncthing {woodpecker_data} -mindepth 1 -delete")
@@ -353,8 +357,10 @@ in
           assert "backup-check" not in miniflux_categories(), "Miniflux's category survived the deletion"
           assert "backup_check" not in woodpecker_tables(), "Woodpecker's table survived the deletion"
 
-          # What the services make after the backup must not survive the restore either.
+          # What the services make after the backup must not survive the restore either, even a
+          # file with the same size and modification time as the one backed up.
           server.succeed(f"echo new > {created_after_backup}")
+          server.succeed(f"echo BACKUP-CHECK > {markers[0]} && touch --date=@{backed_up_mtime} {markers[0]}")
           server.succeed("runuser -u postgres -- psql --dbname=miniflux --command='CREATE TABLE created_after_backup (x int)'")
 
           # A filesystem mounted inside a path would have its contents deleted, so restoring must

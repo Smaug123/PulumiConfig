@@ -6,11 +6,11 @@
 # backup_password and backup_environment (variable assignments, such as AWS_ACCESS_KEY_ID=...,
 # which Bash reads).
 #
-# A backup stops the sources' units, copies their paths into a staging directory and dumps their
-# PostgreSQL databases, starts the units again, and then backs up the staging directory. Every
-# service's data is therefore captured at one moment, with nothing writing to it, at the cost of a
-# few seconds' downtime. Only a snapshot which restic saved without error is tagged `complete`, and
-# only those can be restored.
+# A backup stops the sources' units, copies their directories into a fresh staging directory and
+# dumps their PostgreSQL databases, starts again the units which were running, and then backs up
+# the staging directory. Every service's data is therefore captured at one moment, with nothing
+# writing to it, at the cost of a few seconds' downtime. Every snapshot is tagged with `tag`, and
+# only one which restic saved without error is also tagged `complete`; only those can be restored.
 {
   config,
   lib,
@@ -22,26 +22,31 @@
   paths = lib.concatMap (s: s.paths) sources;
   postgresDatabases = lib.concatMap (s: s.postgresDatabases) sources;
   units = lib.unique (lib.concatMap (s: s.units) sources);
+  usesPostgres = postgresDatabases != [];
 
+  # Where backups copy the data and restores unpack snapshots. Both are emptied by each run.
   staging = "/var/lib/backup-staging";
+  restoring = "/var/lib/backup-restore";
   stagedPath = path: "${staging}/files${path}";
   postgresDump = db: "${staging}/postgres/${db}.dump";
-  snapshotPaths = map stagedPath paths ++ lib.optional (postgresDatabases != []) "${staging}/postgres";
+  snapshotPaths = map stagedPath paths ++ map postgresDump postgresDatabases;
 
-  # Restoring replaces each path whole, so no path may contain another or appear twice.
-  nested = lib.filter (pair: lib.hasPrefix "${pair.b}/" pair.a) (lib.cartesianProduct {
+  overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
+  # Restoring empties each path, so no path may contain another, appear twice, or contain or lie in
+  # the directories where the scripts work.
+  overlapping = lib.filter (pair: pair.a < pair.b && overlaps pair.a pair.b) (lib.cartesianProduct {
     a = paths;
     b = paths;
   });
   duplicates = lib.unique (lib.filter (path: lib.count (p: p == path) paths > 1) paths);
+  inWorkingDirectories = lib.filter (path: overlaps path staging || overlaps path restoring) paths;
 
   secrets = config.services.json-secrets.secretsDir;
   postgres = config.services.postgresql.package;
-  usesPostgres = postgresDatabases != [];
 
   # Shared by both scripts: the lock which keeps a backup and a restore from interleaving, restic
-  # with the repository's credentials (which nothing else sees), and the units' stopping and
-  # starting.
+  # with the repository's credentials (which nothing else sees), and the checks and unit handling
+  # which both need.
   common = ''
     exec 9>/run/backups.lock
     flock 9
@@ -63,37 +68,61 @@
       runuser -u postgres -- env -i PATH=${postgres}/bin "$@"
     }
 
-    units=(${lib.escapeShellArgs units})
+    psql_value() {
+      as_postgres psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"
+    }
 
+    fail() {
+      echo "$(basename "$0"): $*" >&2
+      exit 1
+    }
+
+    paths=(${lib.escapeShellArgs paths})
+
+    # Each path must be its own canonical name, so that no symlink makes it alias another
+    # directory, or hides a filesystem mounted inside it from the check before restoring.
+    for path in "''${paths[@]}"; do
+      if [ "$(realpath --canonicalize-missing "$path")" != "$path" ]; then
+        fail "$path isn't a canonical path"
+      fi
+    done
+
+    units=(${lib.escapeShellArgs units})
+    running=()
+
+    # Stops every unit, after noting which were running, so that only those are started again.
     stop_units() {
       if [ ''${#units[@]} -eq 0 ]; then
         return
       fi
+      for unit in "''${units[@]}"; do
+        case "$(systemctl show --property=ActiveState --value "$unit")" in
+          active | activating | reloading) running+=("$unit") ;;
+        esac
+      done
       systemctl stop "''${units[@]}"
       # A unit which something else wants can be started again as soon as it stops, and would then
       # write to its data while it's copied or replaced.
       for unit in "''${units[@]}"; do
         state=$(systemctl show --property=ActiveState --value "$unit")
         if [ "$state" != inactive ] && [ "$state" != failed ]; then
-          echo "$unit is $state after being stopped" >&2
-          return 1
+          fail "$unit is $state after being stopped"
         fi
       done
     }
 
     start_units() {
-      if [ ''${#units[@]} -gt 0 ]; then
-        systemctl start "''${units[@]}"
+      if [ ''${#running[@]} -gt 0 ]; then
+        systemctl start "''${running[@]}"
       fi
     }
   '';
 
-  runtimeInputs = [pkgs.coreutils pkgs.gawk pkgs.util-linux pkgs.systemd pkgs.rsync] ++ lib.optional usesPostgres postgres;
-  rsync = "rsync --archive --hard-links --acls --xattrs --numeric-ids --delete";
+  runtimeInputs = [pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.util-linux pkgs.systemd pkgs.jq] ++ lib.optional usesPostgres postgres;
 
   backup = pkgs.writeShellApplication {
     name = "backup-data";
-    runtimeInputs = runtimeInputs ++ [pkgs.jq];
+    inherit runtimeInputs;
     text =
       common
       + ''
@@ -106,46 +135,57 @@
           restic init
         }
 
-        mkdir -p ${staging}/files ${staging}/postgres
-        chmod 0700 ${staging}
-
-        trap start_units EXIT
-        stop_units
+        for path in "''${paths[@]}"; do
+          if [ ! -d "$path" ]; then
+            fail "$path isn't a directory"
+          fi
+        done
       ''
-      + lib.concatMapStrings (path: ''
-        if [ -d ${lib.escapeShellArg path} ]; then
-          mkdir -p ${lib.escapeShellArg (stagedPath path)}
-          ${rsync} ${lib.escapeShellArg "${path}/"} ${lib.escapeShellArg "${stagedPath path}/"}
-        elif [ -e ${lib.escapeShellArg path} ]; then
-          mkdir -p "$(dirname ${lib.escapeShellArg (stagedPath path)})"
-          ${rsync} ${lib.escapeShellArg path} ${lib.escapeShellArg (stagedPath path)}
-        else
-          echo "backup-data: ${path} doesn't exist" >&2
-          exit 1
+      + lib.concatMapStrings (db: ''
+        # A dump restored into a new database brings back the database's contents, but not its own
+        # settings or permissions.
+        plain=$(psql_value --set=db=${lib.escapeShellArg db} <<'EOF'
+        SELECT d.datacl IS NULL AND NOT EXISTS (SELECT FROM pg_db_role_setting s WHERE s.setdatabase = d.oid)
+        FROM pg_database d WHERE d.datname = :'db';
+        EOF
+        )
+        if [ "$plain" != t ]; then
+          fail "database ${db} doesn't exist, or has settings or permissions of its own, which restoring wouldn't bring back"
         fi
       '')
-      paths
+      postgresDatabases
+      + ''
+        rm -rf ${staging}
+        mkdir -m 0700 ${staging}
+        mkdir ${staging}/files ${staging}/postgres
+        trap 'start_units; rm -rf ${staging}' EXIT
+        stop_units
+        for path in "''${paths[@]}"; do
+          mkdir -p "${staging}/files$path"
+          cp --archive "$path/." "${staging}/files$path/"
+        done
+      ''
       + lib.concatMapStrings (db: ''
         as_postgres pg_dump --format=custom ${lib.escapeShellArg db} > ${lib.escapeShellArg (postgresDump db)}
       '')
       postgresDatabases
       + ''
-        trap - EXIT
+        trap 'rm -rf ${staging}' EXIT
         start_units
 
         # restic exits 3 when it saved a snapshot but couldn't read some files, and pipefail then
-        # stops the script before that snapshot is tagged.
-        snapshot=$(restic backup --json --quiet ${lib.escapeShellArgs snapshotPaths} \
+        # stops the script before that snapshot is tagged complete.
+        snapshot=$(restic backup --json --quiet --tag ${cfg.tag} ${lib.escapeShellArgs snapshotPaths} \
           | jq --raw-output 'select(.message_type == "summary") | .snapshot_id')
         if [ -z "$snapshot" ]; then
-          echo "backup-data: restic reported no snapshot" >&2
-          exit 1
+          fail "restic reported no snapshot"
         fi
         restic tag --add complete "$snapshot"
 
-        # Complete and incomplete snapshots are kept separately, so that incomplete ones can't
-        # count towards keeping a day, week or month.
-        restic forget --group-by host,paths,tags --keep-daily 7 --keep-weekly 5 --keep-monthly 12 --prune
+        # Only this job's snapshots are pruned. Complete and incomplete ones are kept separately, so
+        # that incomplete ones can't count towards keeping a day, week or month.
+        restic forget --tag ${cfg.tag} --group-by host,paths,tags \
+          --keep-daily 7 --keep-weekly 5 --keep-monthly 12 --prune
         restic check --read-data-subset=10%
       '';
   };
@@ -156,68 +196,89 @@
     text =
       common
       + ''
-        # Usage: restore-backup [snapshot], restoring the latest complete snapshot by default.
-        snapshot=''${1:-latest}
+        # Usage: restore-backup [snapshot]. By default it restores this host's latest complete
+        # snapshot; a snapshot named explicitly can be from any host, but must be complete.
+        if [ "''${1:-latest}" = latest ]; then
+          selection=(--host "$(uname -n)" --tag "${cfg.tag},complete" latest)
+        else
+          selection=("$1")
+        fi
+        # restic applies tag filters only when it looks for the latest snapshot, so the snapshot's
+        # tags are checked here.
+        snapshot=$(restic snapshots --json "''${selection[@]}" | jq --raw-output '
+          if length == 1 and (.[0].tags // [] | index("${cfg.tag}") and index("complete"))
+          then .[0].id else empty end')
+        if [ -z "$snapshot" ]; then
+          fail "no complete snapshot of this server's data matches ''${1:-latest}"
+        fi
 
         # The snapshot is restored somewhere else first, so that nothing is replaced unless the whole
         # snapshot could be read.
-        work=$(mktemp -d /var/lib/restore-backup.XXXXXX)
-        trap 'rm -rf "$work"' EXIT
-        restic restore "$snapshot" --tag complete --target "$work"
-        for path in ${lib.escapeShellArgs (map stagedPath paths ++ map postgresDump postgresDatabases)}; do
-          if [ ! -e "$work$path" ]; then
-            echo "restore-backup: snapshot $snapshot has no $path" >&2
-            exit 1
+        scratch_db=""
+        cleanup() {
+          rm -rf ${restoring}
+          if [ -n "$scratch_db" ]; then
+            as_postgres dropdb --if-exists "$scratch_db"
+          fi
+        }
+        trap cleanup EXIT
+        rm -rf ${restoring}
+        mkdir -m 0700 ${restoring}
+        restic restore "$snapshot" --target ${restoring}
+        for path in "''${paths[@]}"; do
+          if [ ! -d "${restoring}${staging}/files$path" ]; then
+            fail "snapshot $snapshot has no directory $path"
+          fi
+        done
+        dumps=(${lib.escapeShellArgs (map postgresDump postgresDatabases)})
+        for dump in "''${dumps[@]}"; do
+          if [ ! -f "${restoring}$dump" ]; then
+            fail "snapshot $snapshot has no $dump"
           fi
         done
 
-        # Replacing a path's contents would also delete the contents of any filesystem mounted
-        # inside it. A path which is itself a mount point is fine: its contents are replaced in place.
-        for path in ${lib.escapeShellArgs paths}; do
+        # Emptying a path would also empty any filesystem mounted inside it. A path which is itself
+        # a mount point is fine: its contents are replaced in place.
+        for path in "''${paths[@]}"; do
           mounted=$(findmnt --list --noheadings --output TARGET | awk -v p="$path" 'index($0, p "/") == 1')
           if [ -n "$mounted" ]; then
-            echo "restore-backup: filesystems are mounted inside $path, so nothing was replaced:" >&2
-            echo "$mounted" >&2
-            exit 1
+            fail "filesystems are mounted inside $path, so nothing was replaced: $mounted"
           fi
         done
 
         stop_units
+        for path in "''${paths[@]}"; do
+          mkdir -p "$path"
+          find "$path" -mindepth 1 -delete
+          cp --archive "${restoring}${staging}/files$path/." "$path/"
+        done
       ''
-      + lib.concatMapStrings (path: ''
-        if [ -d "$work"${lib.escapeShellArg (stagedPath path)} ]; then
-          mkdir -p ${lib.escapeShellArg path}
-          ${rsync} "$work"${lib.escapeShellArg "${stagedPath path}/"} ${lib.escapeShellArg "${path}/"}
-        else
-          rm -rf ${lib.escapeShellArg path}
-          mkdir -p "$(dirname ${lib.escapeShellArg path})"
-          ${rsync} "$work"${lib.escapeShellArg (stagedPath path)} ${lib.escapeShellArg path}
-        fi
-      '')
-      paths
-      + lib.concatMapStrings (db: let
-        restoring = "${db}_restoring";
-      in ''
-        # The dump goes into a new database, which replaces the old one only once it's complete, so
-        # that nothing the old one has and the dump lacks survives.
-        owner=$(as_postgres psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 \
-          --set=db=${lib.escapeShellArg db} <<'EOF'
+      + lib.concatMapStrings (db: ''
+        # The dump goes into a new database, which replaces the old one in a single transaction once
+        # it's complete, so that nothing the old one has and the dump lacks survives, and an
+        # interrupted restore leaves the old database in place.
+        owner=$(psql_value --set=db=${lib.escapeShellArg db} <<'EOF'
         SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'db';
         EOF
         )
         if [ -z "$owner" ]; then
-          echo "restore-backup: there's no database ${db} to replace" >&2
-          exit 1
+          fail "there's no database ${db} to replace"
         fi
-        as_postgres dropdb --if-exists ${lib.escapeShellArg restoring}
-        as_postgres createdb --owner="$owner" ${lib.escapeShellArg restoring}
+        suffix="$(date +%s)_$$"
+        # createdb fails if the name is taken, so the scratch database is always this run's own.
+        as_postgres createdb --owner="$owner" ${lib.escapeShellArg db}_restoring_"$suffix"
+        scratch_db=${lib.escapeShellArg db}_restoring_"$suffix"
         as_postgres pg_restore --single-transaction --exit-on-error \
-          --dbname=${lib.escapeShellArg restoring} < "$work"${lib.escapeShellArg (postgresDump db)}
-        as_postgres dropdb ${lib.escapeShellArg db}
-        as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 \
-          --set=from=${lib.escapeShellArg restoring} --set=to=${lib.escapeShellArg db} <<'EOF'
-        ALTER DATABASE :"from" RENAME TO :"to";
+          --dbname="$scratch_db" < ${lib.escapeShellArg "${restoring}${postgresDump db}"}
+        as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --set=db=${lib.escapeShellArg db} \
+          --set=scratch="$scratch_db" --set=old=${lib.escapeShellArg db}_replaced_"$suffix" <<'EOF'
+        BEGIN;
+        ALTER DATABASE :"db" RENAME TO :"old";
+        ALTER DATABASE :"scratch" RENAME TO :"db";
+        COMMIT;
         EOF
+        scratch_db=""
+        as_postgres dropdb ${lib.escapeShellArg db}_replaced_"$suffix"
       '')
       postgresDatabases
       + ''
@@ -230,6 +291,15 @@ in {
 
     package = lib.mkPackageOption pkgs "restic" {};
 
+    tag = lib.mkOption {
+      type = lib.types.strMatching "[a-z0-9-]+";
+      default = "server-data";
+      description = lib.mdDoc ''
+        The restic tag which marks this job's snapshots, so that a repository can also hold other
+        snapshots, which this job neither prunes nor restores.
+      '';
+    };
+
     sources = lib.mkOption {
       default = {};
       description = lib.mdDoc "The data to back up, by service. Each service module declares its own.";
@@ -238,14 +308,15 @@ in {
           paths = lib.mkOption {
             type = lib.types.listOf (lib.types.strMatching "/.*[^/]");
             default = [];
-            description = lib.mdDoc "Directories and files to back up. Restoring replaces the contents of each.";
+            description = lib.mdDoc "Directories to back up. Restoring replaces the contents of each.";
           };
           postgresDatabases = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [];
             description = lib.mdDoc ''
               PostgreSQL databases on the host, backed up with pg_dump. Restoring replaces each with
-              a new database, owned by the old one's owner.
+              a new database, owned by the old one's owner. A database with settings or permissions
+              of its own fails the backup, since restoring wouldn't bring them back.
             '';
           };
           units = lib.mkOption {
@@ -264,14 +335,18 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = nested == [];
-        message = "services.backups.sources: restoring replaces each path whole, so none may contain another: ${
-          lib.concatMapStringsSep ", " (pair: "${pair.a} is in ${pair.b}") nested
+        assertion = overlapping == [];
+        message = "services.backups.sources: restoring empties each path, so none may contain another: ${
+          lib.concatMapStringsSep ", " (pair: "${pair.a} and ${pair.b}") overlapping
         }";
       }
       {
         assertion = duplicates == [];
         message = "services.backups.sources: paths appear more than once: ${toString duplicates}";
+      }
+      {
+        assertion = inWorkingDirectories == [];
+        message = "services.backups.sources: paths overlap ${staging} or ${restoring}, where backups and restores work: ${toString inWorkingDirectories}";
       }
     ];
 
