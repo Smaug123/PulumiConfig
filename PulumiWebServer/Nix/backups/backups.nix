@@ -1,10 +1,12 @@
-# Daily restic backups of the data which each service declares under services.backups.sources, and
-# `restore-backup`, which puts a snapshot's data back in place.
+# Daily restic backups of the data which each service declares under services.backups.sources;
+# `restore-backup`, which puts a snapshot's data back in place; and `backup-restic`, which runs
+# restic on the repository, for instance to create it with `backup-restic init` before the first
+# backup, or to list its snapshots.
 #
 # The repository, its password and any credentials its backend needs come from the secrets
 # backup_repository (a restic repository string, such as s3:https://s3.example.com/bucket),
 # backup_password and backup_environment (variable assignments, such as AWS_ACCESS_KEY_ID=...,
-# which Bash reads).
+# which Bash reads). The repository must be on another machine.
 #
 # A backup stops the sources' units, copies their directories into a fresh staging directory and
 # dumps their PostgreSQL databases, starts again the units which were running, and then backs up
@@ -15,6 +17,8 @@
 #
 # A restore unpacks the snapshot and restores each database dump into a new database before it
 # stops anything, so that a snapshot which can't be restored here is refused with nothing changed.
+# Once it starts replacing data, a file in /var/lib keeps the units from starting, and backups
+# from running, until a restore finishes, even across reboots.
 {
   config,
   lib,
@@ -38,6 +42,8 @@
   snapshotPaths = map stagedPath paths ++ postgresFiles;
   # Exists while a backup or restore has the sources' units stopped; none of them can start then.
   inProgress = "/run/backups-in-progress";
+  # Exists while a restore is replacing data, and after one which didn't finish.
+  unfinishedRestore = "/var/lib/backup-restore-unfinished";
 
   overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
   # Restoring empties each path, so no path may contain another, appear twice, or contain or lie in
@@ -47,8 +53,8 @@
     b = paths;
   });
   duplicates = lib.unique (lib.filter (path: lib.count (p: p == path) paths > 1) paths);
-  inWorkingDirectories = lib.filter (path: overlaps path staging || overlaps path restoring) paths;
-  # A restore renames databases while connected to postgres, and creates them from template1.
+  inWorkingDirectories = lib.filter (path: overlaps path staging || overlaps path restoring || overlaps path unfinishedRestore) paths;
+  # A restore renames databases while connected to postgres, and creates them from template0.
   reservedDatabases = lib.filter (db: lib.elem db ["postgres" "template0" "template1"]) postgresDatabases;
 
   secrets = config.services.json-secrets.secretsDir;
@@ -65,31 +71,41 @@
     FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = :'db';
   '';
 
-  # Shared by both scripts: the lock which keeps a backup and a restore from interleaving, restic
-  # with the repository's credentials (which nothing else sees), and the checks and unit handling
-  # which both need.
+  # restic, with the repository's credentials, which nothing else sees. A repository on this
+  # server's own disks would be lost with them, and a restore could replace it with the older copy
+  # of it in a snapshot, so the repository must have the prefix of a remote backend.
+  resticFunction = ''
+    fail() {
+      echo "$(basename "$0"): $*" >&2
+      exit 1
+    }
+
+    case "$(cat ${secrets}/backup_repository)" in
+      azure:* | b2:* | gs:* | rclone:* | rest:* | s3:* | sftp:* | swift:*) ;;
+      *) fail "the repository must be on another machine, with a prefix such as s3: or rest:" ;;
+    esac
+
+    restic() {
+      (
+        set -a
+        # shellcheck disable=SC1091
+        source ${secrets}/backup_environment
+        set +a
+        export RESTIC_REPOSITORY_FILE=${secrets}/backup_repository
+        export RESTIC_PASSWORD_FILE=${secrets}/backup_password
+        export RESTIC_CACHE_DIR=/var/cache/restic
+        exec ${lib.getExe cfg.package} "$@"
+      )
+    }
+  '';
+
+  # Shared by the backup and restore scripts: the lock which keeps them from interleaving, and the
+  # checks and unit handling which both need.
   common =
-    ''
+    resticFunction
+    + ''
       exec 9>/run/backups.lock
       flock 9
-
-      restic() {
-        (
-          set -a
-          # shellcheck disable=SC1091
-          source ${secrets}/backup_environment
-          set +a
-          export RESTIC_REPOSITORY_FILE=${secrets}/backup_repository
-          export RESTIC_PASSWORD_FILE=${secrets}/backup_password
-          export RESTIC_CACHE_DIR=/var/cache/restic
-          exec ${lib.getExe cfg.package} "$@"
-        )
-      }
-
-      fail() {
-        echo "$(basename "$0"): $*" >&2
-        exit 1
-      }
     ''
     + lib.optionalString usesPostgres ''
       as_postgres() {
@@ -110,23 +126,6 @@
           fail "$path isn't a canonical path"
         fi
       done
-
-      # restic takes a repository with no backend prefix, or with local:, to be a directory here. A
-      # restore would replace it with the older copy of it in the snapshot if it were in a path.
-      repository=$(cat ${secrets}/backup_repository)
-      case "$repository" in
-        local:*) repository_dir=''${repository#local:} ;;
-        azure:* | b2:* | gs:* | rclone:* | rest:* | s3:* | sftp:* | swift:*) repository_dir="" ;;
-        *) repository_dir=$repository ;;
-      esac
-      if [ -n "$repository_dir" ]; then
-        repository_dir=$(realpath --canonicalize-missing "$repository_dir")
-        for dir in "''${paths[@]}" ${staging} ${restoring}; do
-          if [ "$repository_dir" = "$dir" ] || [[ "$repository_dir" == "$dir"/* ]] || [[ "$dir" == "$repository_dir"/* ]]; then
-            fail "the repository $repository_dir overlaps $dir"
-          fi
-        done
-      fi
 
       units=(${lib.escapeShellArgs units})
       running=()
@@ -166,20 +165,31 @@
   newDatabase = i: "backup_restoring_\${suffix}_${toString i}";
   oldDatabase = i: "backup_replaced_\${suffix}_${toString i}";
 
+  backupRestic = pkgs.writeShellApplication {
+    name = "backup-restic";
+    runtimeInputs = [pkgs.coreutils];
+    text =
+      resticFunction
+      + ''
+        restic "$@"
+      '';
+  };
+
   backup = pkgs.writeShellApplication {
     name = "backup-data";
     inherit runtimeInputs;
     text =
       common
       + ''
-        restic cat config --no-lock > /dev/null || {
-          status=$?
-          # 10 means there's no repository there, as opposed to one which can't be reached.
-          if [ "$status" -ne 10 ]; then
-            exit "$status"
-          fi
-          restic init
-        }
+        if [ -e ${unfinishedRestore} ]; then
+          fail "a restore didn't finish, so the data may be partly replaced; run restore-backup"
+        fi
+
+        # The repository is never created here, so that one which has gone missing isn't replaced
+        # by an empty one.
+        if ! restic cat config --no-lock > /dev/null; then
+          fail "can't read the repository; if it's new, create it with backup-restic init"
+        fi
 
         for path in "''${paths[@]}"; do
           if [ ! -d "$path" ]; then
@@ -190,7 +200,7 @@
       + lib.concatMapStrings (db: ''
         # A dump restored into a new database brings back the database's contents, but not its own
         # settings or permissions.
-        plain=$(psql_value --set=db=${lib.escapeShellArg db} <<'EOF'
+        plain=$(psql_value --set=db=${db} <<'EOF'
         SELECT d.datacl IS NULL AND NOT EXISTS (SELECT FROM pg_db_role_setting s WHERE s.setdatabase = d.oid)
         FROM pg_database d WHERE d.datname = :'db';
         EOF
@@ -217,8 +227,8 @@
         done
       ''
       + lib.concatMapStrings (db: ''
-        as_postgres pg_dump --format=custom ${lib.escapeShellArg db} > ${lib.escapeShellArg (postgresDump db)}
-        psql_value --set=db=${lib.escapeShellArg db} > ${lib.escapeShellArg (postgresProperties db)} <<'EOF'
+        as_postgres pg_dump --format=custom ${db} > ${postgresDump db}
+        psql_value --set=db=${db} > ${postgresProperties db} <<'EOF'
         ${propertiesQuery}
         EOF
       '')
@@ -250,33 +260,53 @@
     text =
       common
       + ''
-        # Usage: restore-backup [snapshot]. By default it restores this host's latest complete
-        # snapshot; a snapshot named explicitly can be from any host, but must be complete.
-        if [ "''${1:-latest}" = latest ]; then
-          selection=(--host "$(uname -n)" --tag "${cfg.tag},complete")
-        else
-          selection=("$1")
+        usage="usage: restore-backup [latest | snapshot ID]"
+        if [ $# -gt 1 ]; then
+          fail "$usage"
         fi
-        # restic ignores tag filters when given a snapshot's ID, so the tags are checked here. It
-        # also fails when no snapshot is the latest, so it lists them all and jq finds the latest.
+        # By default this host's latest complete snapshot is restored; a snapshot named explicitly
+        # can be from any host, but must be complete.
+        target=''${1:-latest}
+        if [ "$target" = latest ]; then
+          filters=(--host "$(uname -n)" --tag "${cfg.tag},complete")
+          # restic fails, rather than listing nothing, when there's no latest snapshot.
+          if [ "$(restic snapshots --json "''${filters[@]}" | jq length)" -eq 0 ]; then
+            fail "no complete snapshot of this server's data matches latest"
+          fi
+          selection=("''${filters[@]}" latest)
+        elif [[ "$target" =~ ^[0-9a-f]{8,64}$ ]]; then
+          selection=("$target")
+        else
+          fail "$usage"
+        fi
+        # restic ignores tag filters when given a snapshot's ID, so the tags are checked here.
         snapshot=$(restic snapshots --json "''${selection[@]}" | jq --raw-output '
-          map(select(.tags // [] | index("${cfg.tag}") and index("complete"))) | max_by(.time) | .id // empty')
+          if length == 1 and (.[0].tags // [] | index("${cfg.tag}") and index("complete"))
+          then .[0].id else empty end')
         if [ -z "$snapshot" ]; then
-          fail "no complete snapshot of this server's data matches ''${1:-latest}"
+          fail "no complete snapshot of this server's data matches $target"
+        fi
+
+        # After a restore which didn't finish, no unit is running, but all of them should be once
+        # this one has.
+        resuming=""
+        if [ -e ${unfinishedRestore} ]; then
+          resuming=1
         fi
 
         # The snapshot is unpacked somewhere else, and its dumps restored into new databases, before
-        # anything is stopped or replaced.
+        # anything is stopped or replaced. Until data is replaced, a failure starts the units again.
         new_databases=()
-        stopped=""
         cleanup() {
           rm -rf ${restoring} || true
           for db in "''${new_databases[@]}"; do
             as_postgres dropdb --if-exists "$db" || true
           done
-          if [ -n "$stopped" ]; then
-            echo "$(basename "$0"): the services are stopped, and their data may be partly replaced;" \
-              "restore again, and then start ${toString units}" >&2
+          if [ -e ${unfinishedRestore} ]; then
+            echo "$(basename "$0"): the services' data may be partly replaced, and they can't" \
+              "start until restore-backup succeeds" >&2
+          else
+            start_units
           fi
         }
         trap cleanup EXIT
@@ -306,43 +336,43 @@
       ''
       + lib.optionalString usesPostgres ''
         # The new databases' names come from this run alone, and createdb fails if one is taken.
+        # They're made from template0, which nothing adds to, so that they have only what the
+        # dumps have.
         suffix="$(date +%s)_$$"
       ''
       + lib.concatImapStrings (i: db: ''
-        owner=$(psql_value --set=db=${lib.escapeShellArg db} <<'EOF'
+        owner=$(psql_value --set=db=${db} <<'EOF'
         SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'db';
         EOF
         )
         if [ -z "$owner" ]; then
           fail "there's no database ${db} to replace"
         fi
-        as_postgres createdb --owner="$owner" "${newDatabase i}"
+        as_postgres createdb --template=template0 --owner="$owner" "${newDatabase i}"
         new_databases+=("${newDatabase i}")
         as_postgres pg_restore --single-transaction --exit-on-error \
-          --dbname="${newDatabase i}" < ${lib.escapeShellArg "${restoring}${postgresDump db}"}
+          --dbname="${newDatabase i}" < ${restoring}${postgresDump db}
         properties=$(psql_value --set=db="${newDatabase i}" <<'EOF'
         ${propertiesQuery}
         EOF
         )
-        expected=$(cat ${lib.escapeShellArg "${restoring}${postgresProperties db}"})
+        expected=$(cat ${restoring}${postgresProperties db})
         if [ "$properties" != "$expected" ]; then
           fail "database ${db} was backed up with the properties $expected, but would be restored with $properties"
         fi
       '')
       postgresDatabases
       + ''
-        stopped=1
         stop_units
-        for path in "''${paths[@]}"; do
-          mkdir -p "$path"
-          find "$path" -mindepth 1 -delete
-          cp --archive "${restoring}${staging}/files$path/." "$path/"
-        done
+        if [ -n "$resuming" ]; then
+          running=("''${units[@]}")
+        fi
+        touch ${unfinishedRestore}
       ''
       + lib.optionalString usesPostgres ''
-        # The new databases replace the old ones in a single transaction, so that an interrupted
-        # restore leaves either all the old databases or all the new ones.
-        as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 ${lib.concatImapStringsSep " " (i: db: "--set=db${toString i}=${lib.escapeShellArg db} --set=new${toString i}=\"${newDatabase i}\" --set=old${toString i}=\"${oldDatabase i}\"")
+        # The new databases replace the old ones in a single transaction, before any file is
+        # replaced, so that if any old database is still in use, nothing is replaced.
+        if ! as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 ${lib.concatImapStringsSep " " (i: db: "--set=db${toString i}=${db} --set=new${toString i}=\"${newDatabase i}\" --set=old${toString i}=\"${oldDatabase i}\"")
           postgresDatabases} <<'EOF'
         BEGIN;
         ${lib.concatImapStrings (i: _: ''
@@ -352,11 +382,23 @@
           postgresDatabases}
         COMMIT;
         EOF
+        then
+          # After a restore which didn't finish, the files may still be partly replaced.
+          if [ -z "$resuming" ]; then
+            rm ${unfinishedRestore}
+          fi
+          fail "couldn't replace the databases, so no file was replaced"
+        fi
         new_databases=()
       ''
       + ''
+        for path in "''${paths[@]}"; do
+          mkdir -p "$path"
+          find "$path" -mindepth 1 -delete
+          cp --archive "${restoring}${staging}/files$path/." "$path/"
+        done
+        rm ${unfinishedRestore}
         start_units
-        stopped=""
       ''
       + lib.concatImapStrings (i: _: ''
         as_postgres dropdb "${oldDatabase i}"
@@ -389,7 +431,8 @@ in {
             description = lib.mdDoc "Directories to back up. Restoring replaces the contents of each.";
           };
           postgresDatabases = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
+            # The names also name files, and appear unquoted in the scripts.
+            type = lib.types.listOf (lib.types.strMatching "[a-z_][a-z0-9_]*");
             default = [];
             description = lib.mdDoc ''
               PostgreSQL databases on the host, backed up with pg_dump. Restoring replaces each with
@@ -425,7 +468,7 @@ in {
       }
       {
         assertion = inWorkingDirectories == [];
-        message = "services.backups.sources: paths overlap ${staging} or ${restoring}, where backups and restores work: ${toString inWorkingDirectories}";
+        message = "services.backups.sources: paths overlap ${staging}, ${restoring} or ${unfinishedRestore}, where backups and restores work: ${toString inWorkingDirectories}";
       }
       {
         assertion = reservedDatabases == [];
@@ -439,12 +482,14 @@ in {
 
     systemd.services =
       lib.genAttrs (map (lib.removeSuffix ".service") units) (_: {
-        unitConfig.AssertPathExists = "!${inProgress}";
+        unitConfig.AssertPathExists = ["!${inProgress}" "!${unfinishedRestore}"];
       })
       // {
         backup-data = {
           description = "Back up the services' data with restic";
-          after = ["json-secrets.service" "network-online.target"];
+          # A backup which the timer catches up on at boot waits for the units to start, so that it
+          # doesn't find them stopped and leave them so. Being after them doesn't start them.
+          after = ["json-secrets.service" "network-online.target"] ++ units;
           wants = ["json-secrets.service" "network-online.target"];
           # A deploy which changes the backup shouldn't run one.
           restartIfChanged = false;
@@ -466,6 +511,6 @@ in {
       };
     };
 
-    environment.systemPackages = [restore];
+    environment.systemPackages = [restore backupRestic];
   };
 }
