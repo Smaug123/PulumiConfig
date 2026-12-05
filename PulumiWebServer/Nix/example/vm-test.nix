@@ -345,7 +345,11 @@ in
 
           def wait_for_services() -> None:
               for unit in units:
-                  server.wait_for_unit(unit)
+                  if unit == "woodpecker-agent-docker-agent":
+                      # It can't reach the server in this network, so it only ever restarts.
+                      server.wait_until_succeeds(f"systemctl show --property=ActiveState --value {unit} | grep -Ex 'active|activating'")
+                  else:
+                      server.wait_for_unit(unit)
               server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
@@ -380,6 +384,10 @@ in
           backup_refuses("create it with backup-restic init")
           server.succeed(f"{restic} init")
 
+          server.succeed("runuser -u postgres -- psql --command='COMMENT ON DATABASE miniflux IS $$backup-check$$'")
+          backup_refuses("a comment or security labels of its own")
+          server.succeed("runuser -u postgres -- psql --command='COMMENT ON DATABASE miniflux IS NULL'")
+
           backed_up_mtime = server.succeed(f"stat --format=%Y {markers[0]}").strip()
           server.succeed("systemctl start backup-data.service")
           # Without its complete tag, the snapshot mustn't be restored as the latest, nor by naming it.
@@ -394,11 +402,18 @@ in
               assert "no complete snapshot" in refusal, refusal
           server.succeed(f"{restic} tag --add complete {snapshot}")
 
+          # As if a backup had been killed with the services stopped: the next one must start them.
+          server.succeed(f"systemctl stop {' '.join(units)}")
+          server.succeed(f"printf '%s\\n' {' '.join(units)} > /run/backups-stopped-units && touch /run/backups-in-progress")
+          server.succeed("systemctl start backup-data.service")
+          wait_for_services()
+
           # A repository on the server itself isn't a backup.
           repository = server.succeed("cat /run/secrets/backup_repository")
-          server.succeed("echo /var/lib/local-repository > /run/secrets/backup_repository")
-          backup_refuses("the repository must be on another machine")
-          server.fail("test -e /var/lib/local-repository")
+          for local in ["/var/lib/local-repository", "rclone:/var/lib/local-repository"]:
+              server.succeed(f"echo {local} > /run/secrets/backup_repository")
+              backup_refuses("the repository must be on another machine")
+              server.fail("test -e /var/lib/local-repository")
           server.succeed(f"printf %s {repository} > /run/secrets/backup_repository")
 
           # While a backup or restore has stopped the services, or a restore didn't finish, nothing

@@ -42,7 +42,10 @@
   snapshotPaths = map stagedPath paths ++ postgresFiles;
   # Exists while a backup or restore has the sources' units stopped; none of them can start then.
   inProgress = "/run/backups-in-progress";
-  # Exists while a restore is replacing data, and after one which didn't finish.
+  # The units which a backup or restore stopped and will start again, kept in case it's killed.
+  stoppedUnits = "/run/backups-stopped-units";
+  # Exists while a restore is replacing data, and after one which didn't finish. It lists the old
+  # databases which the restore replaced, which the restore which finishes drops.
   unfinishedRestore = "/var/lib/backup-restore-unfinished";
 
   overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
@@ -73,7 +76,8 @@
 
   # restic, with the repository's credentials, which nothing else sees. A repository on this
   # server's own disks would be lost with them, and a restore could replace it with the older copy
-  # of it in a snapshot, so the repository must have the prefix of a remote backend.
+  # of it in a snapshot, so the repository must have the prefix of a remote backend. (rclone's can
+  # also name a local directory.)
   resticFunction = ''
     fail() {
       echo "$(basename "$0"): $*" >&2
@@ -81,7 +85,7 @@
     }
 
     case "$(cat ${secrets}/backup_repository)" in
-      azure:* | b2:* | gs:* | rclone:* | rest:* | s3:* | sftp:* | swift:*) ;;
+      azure:* | b2:* | gs:* | rest:* | s3:* | sftp:* | swift:*) ;;
       *) fail "the repository must be on another machine, with a prefix such as s3: or rest:" ;;
     esac
 
@@ -129,6 +133,10 @@
 
       units=(${lib.escapeShellArgs units})
       running=()
+      # A run which was killed while the units were stopped left a list of those to start again.
+      if [ -e ${stoppedUnits} ]; then
+        mapfile -t running < ${stoppedUnits}
+      fi
 
       # Stops every unit, after noting which were running, so that only those are started again.
       stop_units() {
@@ -141,6 +149,9 @@
             active | activating | reloading) running+=("$unit") ;;
           esac
         done
+        if [ ''${#running[@]} -gt 0 ]; then
+          printf '%s\n' "''${running[@]}" > ${stoppedUnits}
+        fi
         systemctl stop "''${units[@]}"
         for unit in "''${units[@]}"; do
           state=$(systemctl show --property=ActiveState --value "$unit")
@@ -155,6 +166,7 @@
         if [ ''${#running[@]} -gt 0 ]; then
           systemctl start "''${running[@]}"
         fi
+        rm -f ${stoppedUnits}
       }
     '';
 
@@ -198,15 +210,18 @@
         done
       ''
       + lib.concatMapStrings (db: ''
-        # A dump restored into a new database brings back the database's contents, but not its own
-        # settings or permissions.
+        # A dump restored into a new database brings back the database's contents, but not what's
+        # set on the database itself.
         plain=$(psql_value --set=db=${db} <<'EOF'
-        SELECT d.datacl IS NULL AND NOT EXISTS (SELECT FROM pg_db_role_setting s WHERE s.setdatabase = d.oid)
+        SELECT d.datacl IS NULL
+          AND NOT EXISTS (SELECT FROM pg_db_role_setting s WHERE s.setdatabase = d.oid)
+          AND NOT EXISTS (SELECT FROM pg_shdescription c WHERE c.objoid = d.oid AND c.classoid = 'pg_database'::regclass)
+          AND NOT EXISTS (SELECT FROM pg_shseclabel l WHERE l.objoid = d.oid AND l.classoid = 'pg_database'::regclass)
         FROM pg_database d WHERE d.datname = :'db';
         EOF
         )
         if [ "$plain" != t ]; then
-          fail "database ${db} doesn't exist, or has settings or permissions of its own, which restoring wouldn't bring back"
+          fail "database ${db} doesn't exist, or has settings, permissions, a comment or security labels of its own, which restoring wouldn't bring back"
         fi
       '')
       postgresDatabases
@@ -227,7 +242,8 @@
         done
       ''
       + lib.concatMapStrings (db: ''
-        as_postgres pg_dump --format=custom ${db} > ${postgresDump db}
+        # The services are stopped, so the dump mustn't wait long for anything else's locks.
+        as_postgres pg_dump --format=custom --lock-wait-timeout=60s ${db} > ${postgresDump db}
         psql_value --set=db=${db} > ${postgresProperties db} <<'EOF'
         ${propertiesQuery}
         EOF
@@ -294,6 +310,17 @@
           resuming=1
         fi
 
+        # Emptying a path would also empty any filesystem mounted inside it. A path which is itself
+        # a mount point is fine: its contents are replaced in place.
+        check_mounts() {
+          for path in "''${paths[@]}"; do
+            mounted=$(findmnt --list --noheadings --output TARGET | awk -v p="$path" 'index($0, p "/") == 1')
+            if [ -n "$mounted" ]; then
+              fail "filesystems are mounted inside $path, so nothing was replaced: $mounted"
+            fi
+          done
+        }
+
         # The snapshot is unpacked somewhere else, and its dumps restored into new databases, before
         # anything is stopped or replaced. Until data is replaced, a failure starts the units again.
         new_databases=()
@@ -325,14 +352,7 @@
           fi
         done
 
-        # Emptying a path would also empty any filesystem mounted inside it. A path which is itself
-        # a mount point is fine: its contents are replaced in place.
-        for path in "''${paths[@]}"; do
-          mounted=$(findmnt --list --noheadings --output TARGET | awk -v p="$path" 'index($0, p "/") == 1')
-          if [ -n "$mounted" ]; then
-            fail "filesystems are mounted inside $path, so nothing was replaced: $mounted"
-          fi
-        done
+        check_mounts
       ''
       + lib.optionalString usesPostgres ''
         # The new databases' names come from this run alone, and createdb fails if one is taken.
@@ -367,11 +387,17 @@
         if [ -n "$resuming" ]; then
           running=("''${units[@]}")
         fi
+        # Something may have been mounted since the check before.
+        check_mounts
+        # The mark must be on disk before anything is replaced.
         touch ${unfinishedRestore}
+        sync ${unfinishedRestore} ${dirOf unfinishedRestore}
       ''
       + lib.optionalString usesPostgres ''
         # The new databases replace the old ones in a single transaction, before any file is
         # replaced, so that if any old database is still in use, nothing is replaced.
+        printf '%s\n' ${lib.concatImapStringsSep " " (i: _: "\"${oldDatabase i}\"") postgresDatabases} >> ${unfinishedRestore}
+        sync ${unfinishedRestore}
         if ! as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 ${lib.concatImapStringsSep " " (i: db: "--set=db${toString i}=${db} --set=new${toString i}=\"${newDatabase i}\" --set=old${toString i}=\"${oldDatabase i}\"")
           postgresDatabases} <<'EOF'
         BEGIN;
@@ -383,8 +409,13 @@
         COMMIT;
         EOF
         then
-          # After a restore which didn't finish, the files may still be partly replaced.
-          if [ -z "$resuming" ]; then
+          # psql can fail after the transaction commits, so the mark is removed only if every new
+          # database still has its new name. After a restore which didn't finish, the files may
+          # still be partly replaced, and the mark stays.
+          unrenamed=$(psql_value --command="SELECT count(*) FROM pg_database WHERE datname IN (${
+          lib.concatImapStringsSep ", " (i: _: "'${newDatabase i}'") postgresDatabases
+        })") || unrenamed=""
+          if [ -z "$resuming" ] && [ "$unrenamed" = ${toString (lib.length postgresDatabases)} ]; then
             rm ${unfinishedRestore}
           fi
           fail "couldn't replace the databases, so no file was replaced"
@@ -394,16 +425,24 @@
       + ''
         for path in "''${paths[@]}"; do
           mkdir -p "$path"
-          find "$path" -mindepth 1 -delete
+          find "$path" -xdev -mindepth 1 -delete
           cp --archive "${restoring}${staging}/files$path/." "$path/"
         done
+        # The restored data must be on disk before the mark goes.
+        sync
+      ''
+      + lib.optionalString usesPostgres ''
+        mapfile -t replaced < ${unfinishedRestore}
+      ''
+      + ''
         rm ${unfinishedRestore}
         start_units
       ''
-      + lib.concatImapStrings (i: _: ''
-        as_postgres dropdb "${oldDatabase i}"
-      '')
-      postgresDatabases;
+      + lib.optionalString usesPostgres ''
+        for db in "''${replaced[@]}"; do
+          as_postgres dropdb --if-exists "$db"
+        done
+      '';
   };
 in {
   options.services.backups = {
