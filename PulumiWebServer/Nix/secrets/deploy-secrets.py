@@ -158,20 +158,14 @@ def main() -> int:
                 password_hash = hash_password(value)
                 value = f"{service_secrets['user']}:{password_hash}"
 
-            # Database passwords owned by root need to be world-readable
-            # so postgres (via sudo) can read them
-            mode = 0o444 if uid == 0 else 0o440
-
             if args.dry_run:
                 preview = value[:20] + "..." if len(value) > 20 else value
-                mode_str = "0444" if mode == 0o444 else "0440"
-                msg = f"Would create {filepath} ({owner}:{group}, {mode_str})"
+                msg = f"Would create {filepath} ({owner}:{group}, 0440)"
                 msg += f": {preview}"
                 print(msg)
             else:
-                deploy_secret(filepath, value, uid, gid, mode)
-                mode_str = "0444" if mode == 0o444 else "0440"
-                print(f"Created {filepath} ({owner}:{group}, {mode_str})")
+                deploy_secret(filepath, value, uid, gid)
+                print(f"Created {filepath} ({owner}:{group}, 0440)")
 
     return 0
 
