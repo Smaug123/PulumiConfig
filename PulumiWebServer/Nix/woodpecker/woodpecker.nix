@@ -68,7 +68,6 @@ in {
     # Gitea's container.
     services.backups.sources.woodpecker = {
       paths = ["/var/lib/private/woodpecker-server"];
-      sqliteDatabases = ["/var/lib/private/woodpecker-server/woodpecker.sqlite"];
       units = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
     };
 

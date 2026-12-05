@@ -298,11 +298,22 @@ in
           woodpecker_db = f"{woodpecker_data}/woodpecker.sqlite"
           units = ["container@gitea", "container@miniflux", "container@radicale", "container@syncthing", "woodpecker-server", "woodpecker-agent-docker-agent"]
           markers = ["/preserve/radicale/data/backup-check", "/preserve/syncthing/backup-check"]
+          created_after_backup = "/preserve/radicale/data/created-after-backup"
+          restic = (
+              "env RESTIC_REPOSITORY_FILE=/run/secrets/backup_repository "
+              + "RESTIC_PASSWORD_FILE=/run/secrets/backup_password ${pkgs.restic}/bin/restic"
+          )
 
           def gitea_user_exists() -> bool:
               status = server.succeed(f"curl --silent --output /dev/null --write-out '%{{http_code}}' {gitea_api}/users/backup-check")
               assert status in ("200", "404"), f"Gitea answered {status} for a user"
               return status == "200"
+
+          def miniflux_tables() -> list[str]:
+              return server.succeed(
+                  "runuser -u postgres -- psql --tuples-only --no-align --dbname=miniflux "
+                  + "--command='SELECT tablename FROM pg_tables'"
+              ).split()
 
           def miniflux_categories() -> list[str]:
               return [c["title"] for c in json.loads(server.succeed(f"curl --fail --silent {miniflux_api}/categories"))]
@@ -328,7 +339,9 @@ in
           for marker in markers:
               server.succeed(f"echo backup-check > {marker}")
 
-          server.succeed("systemctl start restic-backups-data.service")
+          server.succeed("systemctl start backup-data.service")
+          # A snapshot which isn't tagged complete, and is the latest, mustn't be what's restored.
+          server.succeed(f"{restic} backup /etc/hostname")
 
           server.succeed(f"systemctl stop {' '.join(units)}")
           server.succeed(f"find {gitea_data} /preserve/radicale/data /preserve/syncthing {woodpecker_data} -mindepth 1 -delete")
@@ -340,6 +353,21 @@ in
           assert "backup-check" not in miniflux_categories(), "Miniflux's category survived the deletion"
           assert "backup_check" not in woodpecker_tables(), "Woodpecker's table survived the deletion"
 
+          # What the services make after the backup must not survive the restore either.
+          server.succeed(f"echo new > {created_after_backup}")
+          server.succeed("runuser -u postgres -- psql --dbname=miniflux --command='CREATE TABLE created_after_backup (x int)'")
+
+          # A filesystem mounted inside a path would have its contents deleted, so restoring must
+          # refuse before stopping or replacing anything.
+          server.succeed("mkdir /preserve/radicale/data/mounted && mount -t tmpfs none /preserve/radicale/data/mounted")
+          server.fail("restore-backup")
+          server.succeed(f"test -e {created_after_backup}")
+          # The agent can't reach the server in this network, so it's restarting rather than active.
+          for unit in units:
+              if unit != "woodpecker-agent-docker-agent":
+                  server.require_unit_state(unit, "active")
+          server.succeed("umount /preserve/radicale/data/mounted && rmdir /preserve/radicale/data/mounted")
+
           server.succeed("restore-backup")
 
           wait_for_services()
@@ -348,5 +376,7 @@ in
           assert "backup_check" in woodpecker_tables(), f"Woodpecker's table wasn't restored: {woodpecker_tables()}"
           for marker in markers:
               server.succeed(f"grep -qx backup-check {marker}")
+          server.fail(f"test -e {created_after_backup}")
+          assert "created_after_backup" not in miniflux_tables(), "Miniflux kept a table which the backup lacks"
     '';
   })

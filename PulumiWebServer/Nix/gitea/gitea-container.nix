@@ -64,7 +64,6 @@ in {
 
     services.backups.sources.gitea = {
       paths = [dataDir];
-      sqliteDatabases = ["${dataDir}/gitea.db"];
       units = ["container@gitea.service"];
     };
 
