@@ -173,6 +173,8 @@ in
 
       with subtest("secrets decrypt"):
           server.wait_for_unit("json-secrets.service")
+          readable = server.succeed("find /run/secrets -mindepth 1 -perm /o=rwx").split()
+          assert readable == [], f"secrets which every user can read: {readable}"
 
       with subtest("containers start"):
           for c in containers:

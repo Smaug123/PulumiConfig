@@ -66,15 +66,13 @@ def decrypt_secrets(
 def deploy_secret(
     filepath: Path, value: str, uid: int, gid: int, mode: int = 0o440
 ) -> None:
-    # Create file with restrictive permissions first
+    # open's mode applies only to a new file, so an existing file gets its
+    # owner and mode before the value is written, in case others could read it.
     fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
-    try:
-        os.write(fd, value.encode())
-    finally:
-        os.close(fd)
-    # Set ownership and permissions explicitly (not affected by umask)
-    os.chown(filepath, uid, gid)
-    os.chmod(filepath, mode)
+    with os.fdopen(fd, "wb") as f:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        f.write(value.encode())
 
 
 def main() -> int:
@@ -158,20 +156,14 @@ def main() -> int:
                 password_hash = hash_password(value)
                 value = f"{service_secrets['user']}:{password_hash}"
 
-            # Database passwords owned by root need to be world-readable
-            # so postgres (via sudo) can read them
-            mode = 0o444 if uid == 0 else 0o440
-
             if args.dry_run:
                 preview = value[:20] + "..." if len(value) > 20 else value
-                mode_str = "0444" if mode == 0o444 else "0440"
-                msg = f"Would create {filepath} ({owner}:{group}, {mode_str})"
+                msg = f"Would create {filepath} ({owner}:{group}, 0440)"
                 msg += f": {preview}"
                 print(msg)
             else:
-                deploy_secret(filepath, value, uid, gid, mode)
-                mode_str = "0444" if mode == 0o444 else "0440"
-                print(f"Created {filepath} ({owner}:{group}, {mode_str})")
+                deploy_secret(filepath, value, uid, gid)
+                print(f"Created {filepath} ({owner}:{group}, 0440)")
 
     return 0
 
