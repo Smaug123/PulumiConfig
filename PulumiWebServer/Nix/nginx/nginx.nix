@@ -35,14 +35,11 @@
   config = {
     security.acme.acceptTerms = true;
     security.acme.defaults.email = config.services.nginx-config.email;
-    security.acme.certs = {
-      "${config.services.nginx-config.domain}" = {
-        server =
-          if config.services.nginx-config.staging
-          then "https://acme-staging-v02.api.letsencrypt.org/directory"
-          else "https://acme-v02.api.letsencrypt.org/directory";
-      };
-    };
+    # Every certificate, including those which the services' virtual hosts ask for.
+    security.acme.defaults.server =
+      if config.services.nginx-config.staging
+      then "https://acme-staging-v02.api.letsencrypt.org/directory"
+      else "https://acme-v02.api.letsencrypt.org/directory";
 
     networking.firewall.allowedTCPPorts = [
       80 # required for the ACME challenge
