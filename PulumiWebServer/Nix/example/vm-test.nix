@@ -617,5 +617,22 @@ in
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
           # Neither the refused backup after the unfinished restore, nor any restore, is a backup.
           assert backup_time() == last_backup_time, f"the backup time changed to {backup_time()} without a backup"
+
+      # Creating the admin fails once it exists, which the add-user script must recognise from the
+      # error message however Gitea interleaves that with its log lines, which go to the other
+      # stream. A stand-in for Gitea writes them in each order.
+      with subtest("gitea-add-user accepts an admin which already exists"):
+          add_user = server.succeed(
+              "systemctl -M gitea show --property=ExecStart --value gitea-add-user | grep -o 'path=[^ ;]*' | cut -d= -f2"
+          ).strip()
+          error_line = "echo 'Command error: CreateUser: user already exists [name: admin]' >&2"
+          log_line = "echo '2026/12/06 09:41:30 modules/setting/webhook.go:38:loadWebhookFrom() [E] Deprecation: a log line longer than the error'"
+          for first, second in [(error_line, log_line), (log_line, error_line)]:
+              stand_in = f"#!/bin/sh\n[ \"$1\" = migrate ] && exit 0\n{first}\n{second}\nexit 1\n"
+              # The container's root directory, which it sees as /.
+              server.succeed(f"printf %s {shlex.quote(stand_in)} > /var/lib/nixos-containers/gitea/gitea-stand-in")
+              server.succeed("chmod +x /var/lib/nixos-containers/gitea/gitea-stand-in")
+              server.succeed(f"nixos-container run gitea -- env GITEA=/gitea-stand-in WOODPECKER_OAUTH_REDIRECT= {add_user}")
+          server.succeed("rm /var/lib/nixos-containers/gitea/gitea-stand-in")
     '';
   })
