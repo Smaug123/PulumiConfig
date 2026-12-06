@@ -1,0 +1,260 @@
+"""Property tests for reading PureGym's API and describing what to send it."""
+
+import email.message
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+import pytest
+from hypothesis import given, strategies as st
+
+from puregym import (
+    USER_AGENT,
+    PureGym,
+    Token,
+    api_request,
+    label,
+    parse_attendance,
+    parse_gyms,
+    parse_token,
+    prometheus_text,
+    respond,
+    token_is_fresh,
+    token_request,
+)
+
+# PureGym's own fields are ints, so a bool, which Python counts as an int, isn't one.
+not_ints = st.one_of(st.booleans(), st.floats(), st.text(), st.none(), st.lists(st.integers()))
+extra_fields = st.dictionaries(st.text().filter(lambda k: k not in ("Id", "Name", "TotalPeopleInGym")), st.integers())
+
+
+@given(st.dictionaries(st.integers(), st.text()), st.lists(extra_fields))
+def test_parse_gyms_reads_each_gym_s_id_and_name(gyms: dict[int, str], extras: list[dict[str, int]]) -> None:
+    body = [
+        {**extras[i % len(extras)], "Id": gym_id, "Name": name} if extras else {"Id": gym_id, "Name": name}
+        for i, (gym_id, name) in enumerate(gyms.items())
+    ]
+    assert parse_gyms(json.dumps(body).encode()) == gyms
+
+
+@given(not_ints)
+def test_parse_gyms_rejects_an_id_which_isn_t_an_int(gym_id: Any) -> None:
+    with pytest.raises(ValueError):
+        parse_gyms(json.dumps([{"Id": gym_id, "Name": "Somewhere"}]).encode())
+
+
+@given(st.one_of(st.dictionaries(st.text(), st.integers()), st.integers(), st.text()))
+def test_parse_gyms_rejects_anything_but_a_list_of_gyms(body: Any) -> None:
+    with pytest.raises(ValueError):
+        parse_gyms(json.dumps(body).encode())
+
+
+def test_parse_gyms_rejects_a_gym_without_a_name() -> None:
+    with pytest.raises(ValueError):
+        parse_gyms(json.dumps([{"Id": 19}]).encode())
+
+
+def test_parse_gyms_rejects_a_repeated_id() -> None:
+    with pytest.raises(ValueError):
+        parse_gyms(json.dumps([{"Id": 19, "Name": "A"}, {"Id": 19, "Name": "B"}]).encode())
+
+
+@given(st.integers(min_value=0), extra_fields)
+def test_parse_attendance_reads_the_people_in_the_gym(people: int, extra: dict[str, int]) -> None:
+    assert parse_attendance(json.dumps({**extra, "TotalPeopleInGym": people}).encode()) == people
+
+
+@given(st.one_of(not_ints, st.integers(max_value=-1)))
+def test_parse_attendance_rejects_anything_but_a_count(people: Any) -> None:
+    with pytest.raises(ValueError):
+        parse_attendance(json.dumps({"TotalPeopleInGym": people}).encode())
+
+
+@given(st.one_of(st.lists(st.integers()), st.integers(), st.dictionaries(st.text().filter(lambda k: k != "TotalPeopleInGym"), st.integers())))
+def test_parse_attendance_rejects_an_answer_without_a_count(body: Any) -> None:
+    with pytest.raises(ValueError):
+        parse_attendance(json.dumps(body).encode())
+
+
+def test_parse_rejects_what_isn_t_json() -> None:
+    for parse in (parse_gyms, parse_attendance):
+        with pytest.raises(ValueError):
+            parse(b"<html>Service Unavailable</html>")
+
+
+@given(st.text(min_size=1), st.integers(min_value=1), st.floats(min_value=0, max_value=1e12))
+def test_parse_token_expires_when_the_answer_says(value: str, expires_in: int, now: float) -> None:
+    token = parse_token(json.dumps({"access_token": value, "expires_in": expires_in, "token_type": "Bearer"}).encode(), now)
+    assert token == Token(value=value, expires_at=now + expires_in)
+
+
+@given(
+    st.one_of(
+        st.fixed_dictionaries({"access_token": st.just(""), "expires_in": st.integers(min_value=1)}),
+        st.fixed_dictionaries({"access_token": st.text(min_size=1), "expires_in": st.one_of(not_ints, st.integers(max_value=0))}),
+        st.fixed_dictionaries({"access_token": not_ints.filter(lambda v: not isinstance(v, str)), "expires_in": st.integers(min_value=1)}),
+        st.fixed_dictionaries({"expires_in": st.integers(min_value=1)}),
+    )
+)
+def test_parse_token_rejects_an_answer_without_a_usable_token(body: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        parse_token(json.dumps(body).encode(), 0.0)
+
+
+@given(st.floats(min_value=0, max_value=1e12), st.floats(min_value=0, max_value=1e12))
+def test_a_token_is_renewed_a_minute_before_it_expires(expires_at: float, now: float) -> None:
+    assert token_is_fresh(Token(value="t", expires_at=expires_at), now) == (now < expires_at - 60)
+
+
+@given(st.floats(min_value=0, max_value=1e12))
+def test_there_being_no_token_means_getting_one(now: float) -> None:
+    assert not token_is_fresh(None, now)
+
+
+@given(st.text(), st.text())
+def test_token_request_signs_in_with_the_email_and_pin(email: str, pin: str) -> None:
+    request = token_request("https://auth.example/connect/token", email, pin)
+    assert request.full_url == "https://auth.example/connect/token"
+    assert request.get_method() == "POST"
+    assert isinstance(request.data, bytes)
+    form = urllib.parse.parse_qs(request.data.decode(), keep_blank_values=True, strict_parsing=True)
+    assert form == {
+        "grant_type": ["password"],
+        "username": [email],
+        "password": [pin],
+        "scope": ["pgcapi"],
+        "client_id": ["ro.client"],
+    }
+    assert request.get_header("User-agent") == USER_AGENT
+
+
+@given(st.text(min_size=1).filter(lambda t: "\n" not in t and "\r" not in t))
+def test_api_request_carries_the_token(value: str) -> None:
+    request = api_request("https://api.example/api", "/v2/gyms/", Token(value=value, expires_at=0.0))
+    assert request.full_url == "https://api.example/api/v2/gyms/"
+    assert request.get_method() == "GET"
+    assert request.get_header("Authorization") == f"Bearer {value}"
+    assert request.get_header("User-agent") == USER_AGENT
+
+
+@given(st.text())
+def test_label_keeps_only_letters_digits_and_spaces(name: str) -> None:
+    assert all(c == " " or c.isalnum() for c in label(name))
+    assert label(label(name)) == label(name)
+
+
+def test_label_keeps_a_plain_name() -> None:
+    assert label("London Oval") == "London Oval"
+
+
+@given(st.lists(st.tuples(st.text(), st.integers(min_value=0))))
+def test_prometheus_text_gives_one_sample_per_gym(fullness: list[tuple[str, int]]) -> None:
+    lines = prometheus_text(fullness).splitlines()
+    samples = []
+    for line in lines:
+        match = re.fullmatch(r'fullness\{label="([^"\\\n]*)"\} (\d+)', line)
+        assert match is not None, line
+        samples.append((match.group(1), int(match.group(2))))
+    assert samples == [(label(name), people) for name, people in fullness]
+
+
+class Recorded(PureGym):
+    """PureGym with canned answers in place of the network, recording what it's asked."""
+
+    def __init__(self, clock: "Clock", gyms: dict[int, str], people: dict[int, int], expires_in: int = 3600) -> None:
+        super().__init__("https://auth.example/connect/token", "https://api.example/api", "member@example.com", "12345678", clock)
+        self.gym_list, self.people, self.expires_in = gyms, people, expires_in
+        self.requests: list[str] = []
+        # How many API requests from now to refuse as unauthorised.
+        self.refusals = 0
+        self.tokens_issued = 0
+
+    def _send(self, request: urllib.request.Request) -> bytes:
+        self.requests.append(request.full_url)
+        if request.full_url.startswith("https://auth.example/"):
+            self.tokens_issued += 1
+            return json.dumps({"access_token": f"token{self.tokens_issued}", "expires_in": self.expires_in}).encode()
+        assert request.get_header("Authorization") == f"Bearer token{self.tokens_issued}"
+        if self.refusals:
+            self.refusals -= 1
+            raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", email.message.Message(), None)
+        if request.full_url == "https://api.example/api/v2/gyms/":
+            return json.dumps([{"Id": i, "Name": n, "Location": {}} for i, n in self.gym_list.items()]).encode()
+        gym_id = int(request.full_url.removeprefix("https://api.example/api/v2/gymSessions/gym?gymId="))
+        return json.dumps({"TotalPeopleInGym": self.people[gym_id], "TotalPeopleInClasses": 0}).encode()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+def test_signs_in_once_and_keeps_the_token_until_it_nearly_expires(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval"}, {19: 5}, expires_in=600)
+    api.attendance(19)
+    clock.now += 31
+    api.attendance(19)
+    assert api.tokens_issued == 1
+    clock.now += 600 - 60
+    api.attendance(19)
+    assert api.tokens_issued == 2
+
+
+def test_signs_in_again_once_when_the_token_is_refused(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval"}, {19: 5})
+    api.refusals = 1
+    assert api.attendance(19) == 5
+    assert api.tokens_issued == 2
+    clock.now += 31
+    api.refusals = 2
+    with pytest.raises(urllib.error.HTTPError):
+        api.attendance(19)
+    assert api.tokens_issued == 3
+
+
+@given(st.lists(st.floats(min_value=0, max_value=100), max_size=20))
+def test_asks_for_a_gym_s_attendance_at_most_every_30_seconds(gaps: list[float]) -> None:
+    clock = Clock()
+    api = Recorded(clock, {19: "London Oval"}, {19: 5})
+    asked_at: list[float] = []
+    for gap in [0.0, *gaps]:
+        clock.now += gap
+        before = len(api.requests)
+        api.attendance(19)
+        if any("gymSessions" in r for r in api.requests[before:]):
+            asked_at.append(clock.now)
+    assert all(later - earlier > 30 for earlier, later in zip(asked_at, asked_at[1:]))
+    assert asked_at[0] == 1000.0
+
+
+def test_fullness_prometheus_gives_each_asked_for_gym(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval", 7: "Leeds"}, {19: 5, 7: 0})
+    assert respond(api, "/fullness-prometheus", {"gym_id": ["19", "7"]}) == (
+        200,
+        'fullness{label="London Oval"} 5\nfullness{label="Leeds"} 0\n',
+    )
+    assert respond(api, "/fullness-prometheus", {"gym_id": ["8"]})[0] == 404
+    assert respond(api, "/fullness-prometheus", {"gym_id": ["x"]})[0] == 400
+    assert respond(api, "/fullness-prometheus", {})[0] == 400
+
+
+def test_fullness_finds_a_gym_by_id_or_name(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval", 7: "Leeds"}, {19: 5, 7: 2})
+    assert respond(api, "/fullness", {}) == (200, "5 people are in London Oval\n")
+    assert respond(api, "/fullness", {"gym_id": ["7"]}) == (200, "2 people are in Leeds\n")
+    assert respond(api, "/fullness", {"gym_name": ["leeds"]}) == (200, "2 people are in Leeds\n")
+    assert respond(api, "/fullness", {"gym_name": ["Nowhere"]})[0] == 404
+    assert respond(api, "/fullness", {"gym_id": ["7"], "gym_name": ["Leeds"]})[0] == 400
+    assert respond(api, "/gym-mapping", {}) == (200, "19: London Oval\n7: Leeds\n")
+    assert respond(api, "/elsewhere", {})[0] == 404
