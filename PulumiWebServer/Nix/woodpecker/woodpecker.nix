@@ -53,7 +53,8 @@ in {
       });
       environment = {
         WOODPECKER_HOST = "https://${cfg.subdomain}.${cfg.domain}";
-        WOODPECKER_SERVER_ADDR = "localhost:${toString cfg.port}";
+        # nginx proxies to this address. Given localhost, nginx tries [::1] too, where nothing listens.
+        WOODPECKER_SERVER_ADDR = "127.0.0.1:${toString cfg.port}";
         WOODPECKER_LOG_LEVEL = "debug";
         WOODPECKER_GITEA = "true";
         WOODPECKER_GITEA_URL = "https://${config.services.gitea-container.subdomain}.${config.services.gitea-container.domain}";
@@ -109,7 +110,7 @@ in {
       forceSSL = true;
       enableACME = true;
       locations."/" = {
-        proxyPass = "http://localhost:${toString cfg.port}/";
+        proxyPass = "http://127.0.0.1:${toString cfg.port}/";
         recommendedProxySettings = true;
         extraConfig = ''
           proxy_redirect off;

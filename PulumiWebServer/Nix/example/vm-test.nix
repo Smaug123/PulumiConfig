@@ -324,6 +324,24 @@ in
                   print_failures(f"-M {c}")
           assert not failures, f"sites without a working backend: {failures}"
 
+          # Once every backend answers, requesting each site again mustn't make nginx log an error. A
+          # proxy which tries an address where nothing listens still gets an answer from the next
+          # address, so only its error shows it.
+          cursor = server.succeed(
+              "journalctl --unit=nginx.service --lines=0 --show-cursor --quiet | sed -n 's/^-- cursor: //p'"
+          ).strip()
+          results = {site: probe(site) for site in sites if site not in offline_sites}
+          assert all(result == "ok" for result in results.values()), f"sites which stopped answering: {results}"
+          server.succeed("journalctl --sync")
+          errors = [
+              line
+              for line in server.succeed(
+                  f"journalctl --unit=nginx.service --after-cursor={shlex.quote(cursor)} --output=cat"
+              ).splitlines()
+              if "[error]" in line
+          ]
+          assert not errors, f"nginx's errors while every site answered: {errors}"
+
       # Grafana shows a panel whose type it lacks as an error, so every panel of every dashboard
       # which it has loaded must be of a type it has.
       with subtest("every dashboard's panels are of types Grafana has"):
