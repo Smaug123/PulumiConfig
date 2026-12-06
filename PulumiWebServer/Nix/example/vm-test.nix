@@ -646,7 +646,8 @@ in
 
       # Creating the admin fails once it exists, which the add-user script must recognise from the
       # error message however Gitea interleaves that with its log lines, which go to the other
-      # stream. A stand-in for Gitea writes them in each order.
+      # stream. A stand-in for Gitea writes them in each order. The admin's password already works, so
+      # the script mustn't change it, and the stand-in fails anything but creating the admin.
       with subtest("gitea-add-user accepts an admin which already exists"):
           add_user = server.succeed(
               "systemctl -M gitea show --property=ExecStart --value gitea-add-user | grep -o 'path=[^ ;]*' | cut -d= -f2"
@@ -658,7 +659,10 @@ in
               # The container's root directory, which it sees as /.
               server.succeed(f"printf %s {shlex.quote(stand_in)} > /var/lib/nixos-containers/gitea/gitea-stand-in")
               server.succeed("chmod +x /var/lib/nixos-containers/gitea/gitea-stand-in")
-              server.succeed(f"nixos-container run gitea -- env GITEA=/gitea-stand-in WOODPECKER_OAUTH_REDIRECT= {add_user}")
+              server.succeed(
+                  "nixos-container run gitea -- env GITEA=/gitea-stand-in GITEA_PORT=${toString s.gitea-container.port} "
+                  + f"WOODPECKER_OAUTH_REDIRECT= {add_user}"
+              )
           server.succeed("rm /var/lib/nixos-containers/gitea/gitea-stand-in")
 
       # A secret which is changed and deployed again must reach every service which uses it, even
@@ -706,5 +710,58 @@ in
           # Miniflux must still work when it next starts, as it does after each backup.
           server.succeed("systemctl restart container@miniflux")
           server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
+
+      # The admin's password is whatever the secrets say, even once it has been changed. gitea-add-user
+      # checks Woodpecker's OAuth application with that password, so changing it mustn't lose the
+      # application's credentials, even when Gitea refuses the new password.
+      with subtest("gitea-add-user applies a changed admin password and keeps Woodpecker's credentials"):
+          def oauth_credentials() -> str:
+              return server.succeed(
+                  "nixos-container run gitea -- cat /preserve/gitea/data/woodpecker-oauth-id /preserve/gitea/data/woodpecker-oauth-secret"
+              )
+
+          admin = server.succeed("cat /run/secrets/gitea_admin_username").strip()
+
+          def status_with(password: str) -> int:
+              # The status with which Gitea's API answers the admin signing in with this password.
+              return int(server.succeed(
+                  "curl --silent --output /dev/null --write-out '%{http_code}' "
+                  + f"--user {shlex.quote(f'{admin}:{password}')} {gitea_api}/user"
+              ))
+
+          def change_password(password: str) -> str:
+              # Changes the admin's password in the secrets, and restarts Gitea's container as each
+              # night's backup does, which runs gitea-add-user again. Gives gitea-add-user's result.
+              age = "${pkgs.age}/bin/age"
+              server.succeed(
+                  f"{age} --decrypt --identity /etc/age-key.txt /etc/secrets.json.age "
+                  + f"| {jq} --arg password {shlex.quote(password)} '.gitea.admin_password = $password' "
+                  + f"| {age} --recipient \"$(${pkgs.age}/bin/age-keygen -y /etc/age-key.txt)\" --output /etc/secrets.json.age.new"
+              )
+              server.succeed("mv /etc/secrets.json.age.new /etc/secrets.json.age")
+              server.succeed("systemctl restart json-secrets")
+              server.succeed("systemctl restart container@gitea")
+              server.wait_until_succeeds(
+                  "exited=$(systemctl -M gitea show --property=ExecMainExitTimestampMonotonic --value gitea-add-user) "
+                  + "&& [ \"$exited\" -gt 0 ]",
+                  timeout=600,
+              )
+              return server.succeed("systemctl -M gitea show --property=Result --value gitea-add-user").strip()
+
+          credentials = oauth_credentials()
+          old_password = server.succeed("cat /run/secrets/gitea_admin_password").strip()
+          assert status_with(old_password) == 200, "the admin can't sign in with the password from the secrets"
+
+          # Gitea refuses passwords shorter than eight characters.
+          result = change_password("short")
+          assert result != "success", "gitea-add-user succeeded although Gitea refused the password"
+          assert oauth_credentials() == credentials, "a refused password lost Woodpecker's OAuth credentials"
+          assert (status_with(old_password), status_with("short")) == (200, 401), "a refused password changed the admin's"
+
+          new_password = "rotated-admin-password"
+          result = change_password(new_password)
+          assert result == "success", f"gitea-add-user's result was {result}"
+          assert oauth_credentials() == credentials, "a changed password lost Woodpecker's OAuth credentials"
+          assert (status_with(new_password), status_with(old_password)) == (200, 401), "the password didn't change"
     '';
   })
