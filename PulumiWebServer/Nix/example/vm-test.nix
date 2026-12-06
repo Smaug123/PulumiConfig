@@ -646,7 +646,8 @@ in
 
       # Creating the admin fails once it exists, which the add-user script must recognise from the
       # error message however Gitea interleaves that with its log lines, which go to the other
-      # stream. A stand-in for Gitea writes them in each order.
+      # stream. A stand-in for Gitea writes them in each order. The admin's password already works, so
+      # the script mustn't change it, and the stand-in fails anything but creating the admin.
       with subtest("gitea-add-user accepts an admin which already exists"):
           add_user = server.succeed(
               "systemctl -M gitea show --property=ExecStart --value gitea-add-user | grep -o 'path=[^ ;]*' | cut -d= -f2"
@@ -654,14 +655,14 @@ in
           error_line = "echo 'Command error: CreateUser: user already exists [name: admin]' >&2"
           log_line = "echo '2026/12/06 09:41:30 modules/setting/webhook.go:38:loadWebhookFrom() [E] Deprecation: a log line longer than the error'"
           for first, second in [(error_line, log_line), (log_line, error_line)]:
-              stand_in = (
-                  "#!/bin/sh\n[ \"$1\" = migrate ] && exit 0\n[ \"$3\" = change-password ] && exit 0\n"
-                  + f"{first}\n{second}\nexit 1\n"
-              )
+              stand_in = f"#!/bin/sh\n[ \"$1\" = migrate ] && exit 0\n{first}\n{second}\nexit 1\n"
               # The container's root directory, which it sees as /.
               server.succeed(f"printf %s {shlex.quote(stand_in)} > /var/lib/nixos-containers/gitea/gitea-stand-in")
               server.succeed("chmod +x /var/lib/nixos-containers/gitea/gitea-stand-in")
-              server.succeed(f"nixos-container run gitea -- env GITEA=/gitea-stand-in WOODPECKER_OAUTH_REDIRECT= {add_user}")
+              server.succeed(
+                  "nixos-container run gitea -- env GITEA=/gitea-stand-in GITEA_PORT=${toString s.gitea-container.port} "
+                  + f"WOODPECKER_OAUTH_REDIRECT= {add_user}"
+              )
           server.succeed("rm /var/lib/nixos-containers/gitea/gitea-stand-in")
 
       # A secret which is changed and deployed again must reach every service which uses it, even
