@@ -348,6 +348,17 @@ in
           ]
           assert not missing, f"panels of types Grafana lacks, as (dashboard, panel, type): {missing}"
 
+      # The agent can only run pipelines once it has connected to the server, which records when it
+      # last heard from each agent.
+      with subtest("the Woodpecker agent connects to the server"):
+          agents_query = "${pkgs.sqlite}/bin/sqlite3 /var/lib/private/woodpecker-server/woodpecker.sqlite"
+          # Fails at once, rather than by timing out, if the server keeps agents some other way.
+          server.succeed(f"{agents_query} 'SELECT last_contact FROM agents LIMIT 0'")
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT COUNT(*) FROM agents WHERE last_contact > 0')\" -gt 0",
+              timeout=120,
+          )
+
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
@@ -387,13 +398,11 @@ in
                   + "--command='SELECT datname FROM pg_database WHERE datname LIKE $$backup\\_%$$'"
               ).split()
 
-          # Each unit's current run, which changes if it's stopped and started again. The agent
-          # restarts by itself in this network, so it's left out.
+          # Each unit's current run, which changes if it's stopped and started again.
           def invocations() -> dict[str, str]:
               return {
                   unit: server.succeed(f"systemctl show --property=InvocationID --value {unit}").strip()
                   for unit in units
-                  if unit != "woodpecker-agent-docker-agent"
               }
 
           # A restore which refuses must leave the data as it was and the services running.
@@ -402,18 +411,12 @@ in
               server.fail(f"test -e {unfinished_restore}")
               assert "created_after_backup" in miniflux_tables(), "a refused restore replaced Miniflux's database"
               assert scratch_databases() == [], f"a refused restore left databases behind: {scratch_databases()}"
-              # The agent can't reach the server in this network, so it's restarting rather than active.
               for unit in units:
-                  if unit != "woodpecker-agent-docker-agent":
-                      server.require_unit_state(unit, "active")
+                  server.require_unit_state(unit, "active")
 
           def wait_for_services() -> None:
               for unit in units:
-                  if unit == "woodpecker-agent-docker-agent":
-                      # It can't reach the server in this network, so it only ever restarts.
-                      server.wait_until_succeeds(f"systemctl show --property=ActiveState --value {unit} | grep -Ex 'active|activating'")
-                  else:
-                      server.wait_for_unit(unit)
+                  server.wait_for_unit(unit)
               server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
@@ -679,8 +682,7 @@ in
           secret_readers = set(json.loads('${builtins.toJSON secretReaders}'))
 
           def running_since() -> dict[str, int]:
-              # When each service which reads the secrets, and each container, last started. The
-              # Woodpecker agent can't reach its server in this network, so it may be waiting to retry.
+              # When each service which reads the secrets, and each container, last started.
               shown = server.succeed(
                   "systemctl show --property=Id,ActiveState,ExecMainStartTimestampMonotonic "
                   + " ".join(sorted(secret_readers | {f"container@{c}.service" for c in containers}))
@@ -689,11 +691,13 @@ in
               return {
                   u["Id"]: int(u["ExecMainStartTimestampMonotonic"])
                   for u in units
-                  if u["ActiveState"] in ("active", "activating")
+                  if u["ActiveState"] == "active"
               }
 
           before_restart = running_since()
-          assert secret_readers & before_restart.keys(), "no service which reads the secrets is running"
+          # woodpecker-secret runs once and exits. Every other service which reads the secrets runs throughout.
+          not_running = sorted(secret_readers - before_restart.keys() - {"woodpecker-secret.service"})
+          assert not not_running, f"services which read the secrets but weren't running: {not_running}"
           server.succeed("systemctl restart json-secrets")
           # json-secrets queues the restarts without waiting for them.
           server.wait_until_succeeds("test -z \"$(systemctl list-jobs --no-legend)\"", timeout=600)
