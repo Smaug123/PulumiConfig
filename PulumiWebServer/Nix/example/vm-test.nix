@@ -348,6 +348,17 @@ in
           ]
           assert not missing, f"panels of types Grafana lacks, as (dashboard, panel, type): {missing}"
 
+      # The agent can only run pipelines once it has connected to the server, which records when it
+      # last heard from each agent.
+      with subtest("the Woodpecker agent connects to the server"):
+          agents_query = "${pkgs.sqlite}/bin/sqlite3 /var/lib/private/woodpecker-server/woodpecker.sqlite"
+          # Fails at once, rather than by timing out, if the server keeps agents some other way.
+          server.succeed(f"{agents_query} 'SELECT last_contact FROM agents LIMIT 0'")
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT COUNT(*) FROM agents WHERE last_contact > 0')\" -gt 0",
+              timeout=120,
+          )
+
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
