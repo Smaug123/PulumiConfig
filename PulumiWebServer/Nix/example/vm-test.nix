@@ -107,6 +107,10 @@ in
         else mountPoint) (lib.filterAttrs (_: mount: !mount.isReadOnly) container.bindMounts)) (lib.attrValues cfg.containers);
     unbackedMounts = builtins.filter (path: !(builtins.elem path (backedUp ++ notBackedUp))) writableMounts;
 
+    # The example asks for Let's Encrypt's staging server, so that trying it out can't use up the
+    # production server's rate limits. Every certificate must come from there.
+    productionCerts = builtins.attrNames (lib.filterAttrs (_: cert: cert.server != "https://acme-staging-v02.api.letsencrypt.org/directory") cfg.security.acme.certs);
+
     # The services which read the secrets: the containers which a secret is mounted into, and these on
     # the host, which aren't taken from the configuration under test. Woodpecker's server and agent
     # read the secrets through the environment file which woodpecker-secret makes from them.
@@ -206,7 +210,8 @@ in
     assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}";
     assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}";
     assert lib.assertMsg (missingBackupSources == []) "services whose data the example should back up, but doesn't: ${toString missingBackupSources}";
-    assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}"; ''
+    assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}";
+    assert lib.assertMsg (productionCerts == []) "certificates which don't come from Let's Encrypt's staging server: ${toString productionCerts}"; ''
       import json
       import shlex
 
