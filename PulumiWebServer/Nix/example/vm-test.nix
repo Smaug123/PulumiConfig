@@ -107,6 +107,19 @@ in
         else mountPoint) (lib.filterAttrs (_: mount: !mount.isReadOnly) container.bindMounts)) (lib.attrValues cfg.containers);
     unbackedMounts = builtins.filter (path: !(builtins.elem path (backedUp ++ notBackedUp))) writableMounts;
 
+    # The services which read the secrets: the containers which a secret is mounted into, and these on
+    # the host, which aren't taken from the configuration under test. Woodpecker's server and agent
+    # read the secrets through the environment file which woodpecker-secret makes from them.
+    secretReaders =
+      map (c: "container@${c}.service") (builtins.filter (c:
+        lib.any (from: lib.hasPrefix "${s.json-secrets.secretsDir}/" from) (lib.mapAttrsToList (mountPoint: mount:
+          if mount.hostPath != null
+          then mount.hostPath
+          else mountPoint)
+        cfg.containers.${c}.bindMounts))
+      containers)
+      ++ ["miniflux-db-password.service" "woodpecker-secret.service" "woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
+
     # localhost serves nginx's status page to Prometheus, and isn't a site.
     sites = builtins.filter (name: name != "localhost") virtualHosts;
     # onatrain's server fetches the list of stations from National Rail before it listens, and exits
@@ -647,5 +660,51 @@ in
               server.succeed("chmod +x /var/lib/nixos-containers/gitea/gitea-stand-in")
               server.succeed(f"nixos-container run gitea -- env GITEA=/gitea-stand-in WOODPECKER_OAUTH_REDIRECT= {add_user}")
           server.succeed("rm /var/lib/nixos-containers/gitea/gitea-stand-in")
+
+      # A secret which is changed and deployed again must reach every service which uses it, even
+      # one which applies it elsewhere, as Miniflux's database password is applied to its role.
+      with subtest("restarting json-secrets applies changed secrets"):
+          age = "${pkgs.age}/bin/age"
+          server.succeed(
+              f"{age} --decrypt --identity /etc/age-key.txt /etc/secrets.json.age "
+              + f"| {jq} '.miniflux.db_password = \"rotated-password\"' "
+              + f"| {age} --recipient \"$(${pkgs.age}/bin/age-keygen -y /etc/age-key.txt)\" --output /etc/secrets.json.age.new"
+          )
+          server.succeed("mv /etc/secrets.json.age.new /etc/secrets.json.age")
+
+          secret_readers = set(json.loads('${builtins.toJSON secretReaders}'))
+
+          def running_since() -> dict[str, int]:
+              # When each service which reads the secrets, and each container, last started. The
+              # Woodpecker agent can't reach its server in this network, so it may be waiting to retry.
+              shown = server.succeed(
+                  "systemctl show --property=Id,ActiveState,ExecMainStartTimestampMonotonic "
+                  + " ".join(sorted(secret_readers | {f"container@{c}.service" for c in containers}))
+              )
+              units = [dict(line.split("=", 1) for line in block.splitlines()) for block in shown.strip().split("\n\n")]
+              return {
+                  u["Id"]: int(u["ExecMainStartTimestampMonotonic"])
+                  for u in units
+                  if u["ActiveState"] in ("active", "activating")
+              }
+
+          before_restart = running_since()
+          assert secret_readers & before_restart.keys(), "no service which reads the secrets is running"
+          server.succeed("systemctl restart json-secrets")
+          # json-secrets queues the restarts without waiting for them.
+          server.wait_until_succeeds("test -z \"$(systemctl list-jobs --no-legend)\"", timeout=600)
+          after_restart = running_since()
+          restarted = {u for u, started in before_restart.items() if after_restart.get(u, started) > started}
+          stale = sorted((secret_readers & before_restart.keys()) - restarted)
+          disturbed = sorted(restarted - secret_readers)
+          stopped = sorted(before_restart.keys() - after_restart.keys())
+          assert not (stale or disturbed or stopped), (
+              f"once the secrets changed, these read them but didn't restart: {stale}; these don't read them "
+              + f"but restarted: {disturbed}; these stopped: {stopped}"
+          )
+          server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
+          # Miniflux must still work when it next starts, as it does after each backup.
+          server.succeed("systemctl restart container@miniflux")
+          server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
     '';
   })
