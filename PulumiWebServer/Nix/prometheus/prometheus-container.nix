@@ -124,9 +124,10 @@ in {
       wantedBy = ["timers.target"];
       timerConfig = {
         OnCalendar = "daily";
-        RandomizedDelaySec = "1h";
         Persistent = true;
-        # Also look up shortly after boot or deploy, so a fresh machine doesn't wait a day.
+        # Also look up shortly after boot or deploy, so a fresh machine doesn't wait a day. There's
+        # no random delay, because systemd would apply it to this too, and one machine's daily
+        # lookups don't need spreading out.
         OnActiveSec = "1min";
       };
     };
