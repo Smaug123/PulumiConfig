@@ -15,6 +15,10 @@
 # /run keeps anything else from starting them. Every snapshot is tagged with `tag`, and only one
 # which restic saved without error is also tagged `complete`; only those can be restored.
 #
+# A backup which finishes without error, its snapshot pruned and checked, records the moment it
+# captured the data as the metric backup_last_success_timestamp_seconds, in a file which node
+# exporter reads if it runs. Its age is how stale the newest good backup is.
+#
 # A restore unpacks the snapshot and restores each database dump into a new database before it
 # stops anything, so that a snapshot which can't be restored here is refused with nothing changed.
 # Once it starts replacing data, a file in /var/lib keeps the units from starting, and backups
@@ -46,6 +50,8 @@
   stoppedUnits = "/run/backups-stopped-units";
   # Exists while a restore is replacing data, and after one which didn't finish.
   unfinishedRestore = "/var/lib/backup-restore-unfinished";
+  # Node exporter's textfile collector reads the metrics here.
+  metrics = "/var/lib/backup-metrics";
 
   overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
   # Restoring empties each path, so no path may contain another, appear twice, or contain or lie in
@@ -55,7 +61,7 @@
     b = paths;
   });
   duplicates = lib.unique (lib.filter (path: lib.count (p: p == path) paths > 1) paths);
-  inWorkingDirectories = lib.filter (path: overlaps path staging || overlaps path restoring || overlaps path unfinishedRestore) paths;
+  inWorkingDirectories = lib.filter (path: overlaps path staging || overlaps path restoring || overlaps path unfinishedRestore || overlaps path metrics) paths;
   # A restore renames databases while connected to postgres, and creates them from template0. The
   # scripts' own databases are named backup_..., and any left over are dropped.
   reservedDatabases = lib.filter (db: lib.elem db ["postgres" "template0" "template1"] || lib.hasPrefix "backup_" db) postgresDatabases;
@@ -281,6 +287,7 @@
         }
         trap recover EXIT
         stop_units
+        captured=$(date +%s)
         for path in "''${paths[@]}"; do
           mkdir -p "${staging}/files$path"
           cp --archive "$path/." "${staging}/files$path/"
@@ -312,6 +319,16 @@
         restic forget --tag ${cfg.tag} --group-by host,paths,tags \
           --keep-daily 7 --keep-weekly 5 --keep-monthly 12 --prune
         restic check --read-data-subset=10%
+
+        # Node exporter reads only files ending in .prom, so it never sees a partly written one.
+        cat > ${metrics}/backups.prom.new <<EOF
+        # HELP backup_last_success_timestamp_seconds When the newest backup which finished without error captured the data.
+        # TYPE backup_last_success_timestamp_seconds gauge
+        backup_last_success_timestamp_seconds $captured
+        EOF
+        # Node exporter runs as another user.
+        chmod 0644 ${metrics}/backups.prom.new
+        mv ${metrics}/backups.prom.new ${metrics}/backups.prom
       '';
   };
 
@@ -554,7 +571,7 @@ in {
       }
       {
         assertion = inWorkingDirectories == [];
-        message = "services.backups.sources: paths overlap ${staging}, ${restoring} or ${unfinishedRestore}, where backups and restores work: ${toString inWorkingDirectories}";
+        message = "services.backups.sources: paths overlap ${staging}, ${restoring}, ${unfinishedRestore} or ${metrics}, where backups and restores work: ${toString inWorkingDirectories}";
       }
       {
         assertion = reservedDatabases == [];
@@ -596,6 +613,10 @@ in {
         Persistent = true;
       };
     };
+
+    # Before the first backup, so that node exporter finds the directory.
+    systemd.tmpfiles.rules = ["d ${metrics} 0755 root root -"];
+    services.prometheus.exporters.node.extraFlags = ["--collector.textfile.directory=${metrics}"];
 
     environment.systemPackages = [restore backupRestic];
   };

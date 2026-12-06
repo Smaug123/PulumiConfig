@@ -363,8 +363,34 @@ in
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
 
+          node_exporter = "http://192.168.100.1:${toString s.prometheus-container.node-exporter-port}/metrics"
+          prometheus_api = "http://${s.prometheus-container.containerAddress}:${toString s.prometheus-container.port}/api/v1/query"
+          jq = "${pkgs.jq}/bin/jq"
+
+          # When the newest backup which finished without error captured the data, as node exporter
+          # reports it, or None before any has.
+          def backup_time() -> float | None:
+              values = [
+                  float(line.split()[1])
+                  for line in server.succeed(f"curl --fail --silent {node_exporter}").splitlines()
+                  if line.startswith("backup_last_success_timestamp_seconds ")
+              ]
+              assert len(values) <= 1, f"node exporter reports several backup times: {values}"
+              return values[0] if values else None
+
+          def prometheus_query(expr: str) -> list[dict]:
+              return json.loads(server.succeed(
+                  f"curl --fail --silent --get {prometheus_api} --data-urlencode {shlex.quote('query=' + expr)}"
+              ))["data"]["result"]
+
+          # The dashboard's panel for the backups' age, whose query must work on what's exported.
+          dashboard = json.load(open("${../grafana/node.json}"))
+          [backup_panel] = [p for p in dashboard["panels"] if p.get("title") == "Time since the last backup"]
+          [backup_age_expr] = [t["expr"] for t in backup_panel["targets"]]
+
           # The test runs every backup itself.
           server.succeed("systemctl stop backup-data.timer")
+          assert backup_time() is None, f"a backup time was reported before any backup: {backup_time()}"
           wait_for_services()
           server.succeed(
               f"runuser -u gitea -- env HOME=/tmp GITEA_WORK_DIR={gitea_data} ${pkgs.gitea}/bin/gitea "
@@ -402,9 +428,27 @@ in
           server.succeed("runuser -u postgres -- psql --command='ALTER DATABASE miniflux CONNECTION LIMIT 50'")
           backup_refuses("but restoring it would give")
           server.succeed("runuser -u postgres -- psql --command='ALTER DATABASE miniflux CONNECTION LIMIT -1'")
+          assert backup_time() is None, f"a refused backup reported a backup time: {backup_time()}"
 
           backed_up_mtime = server.succeed(f"stat --format=%Y {markers[0]}").strip()
+          before_backup = int(server.succeed("date +%s"))
           server.succeed("systemctl start backup-data.service")
+          after_backup = int(server.succeed("date +%s"))
+          first_backup_time = backup_time()
+          assert first_backup_time is not None and before_backup <= first_backup_time <= after_backup, (
+              f"the backup between {before_backup} and {after_backup} reported {first_backup_time}"
+          )
+          # Prometheus scrapes it, and the dashboard shows its age in hours.
+          server.wait_until_succeeds(
+              f"curl --fail --silent --get {prometheus_api} "
+              + f"--data-urlencode 'query=backup_last_success_timestamp_seconds == {int(first_backup_time)}' "
+              + f"| {jq} --exit-status '.data.result | length == 1'",
+              timeout=300,
+          )
+          # Each result is the time at which Prometheus evaluated the query, and the value then.
+          [(evaluated, age)] = [(float(r["value"][0]), float(r["value"][1])) for r in prometheus_query(backup_age_expr)]
+          expected_age = (evaluated - first_backup_time) / 3600
+          assert abs(age - expected_age) < 1e-6, f"the dashboard shows the backup's age as {age} hours, not {expected_age}"
           # Without its complete tag, the snapshot mustn't be restored as the latest, nor by naming it.
           # Changing a snapshot's tags gives it a new ID.
           def latest_snapshot() -> str:
@@ -429,6 +473,10 @@ in
           server.succeed(f"printf '%s\\n' {' '.join(units)} > /run/backups-stopped-units && touch /run/backups-in-progress")
           server.succeed("systemctl start backup-data.service")
           wait_for_services()
+          last_backup_time = backup_time()
+          assert last_backup_time is not None and last_backup_time > first_backup_time, (
+              f"a later backup reported {last_backup_time}, after {first_backup_time}"
+          )
 
           # A repository on the server itself isn't a backup.
           repository = server.succeed("cat /run/secrets/backup_repository")
@@ -437,6 +485,7 @@ in
               backup_refuses("the repository must be on another machine")
               server.fail("test -e /var/lib/local-repository")
           server.succeed(f"printf %s {repository} > /run/secrets/backup_repository")
+          assert backup_time() == last_backup_time, f"a refused backup reported {backup_time()}"
 
           # While a backup or restore has stopped the services, or a restore didn't finish, nothing
           # may start them.
@@ -537,5 +586,7 @@ in
           assert "in_template" not in miniflux_tables(), "the restored database has template1's table"
           server.fail(f"test -e {unfinished_restore}")
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
+          # Neither the refused backup after the unfinished restore, nor any restore, is a backup.
+          assert backup_time() == last_backup_time, f"the backup time changed to {backup_time()} without a backup"
     '';
   })
