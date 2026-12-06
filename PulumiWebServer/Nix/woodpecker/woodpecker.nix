@@ -58,7 +58,10 @@ in {
         WOODPECKER_GITEA = "true";
         WOODPECKER_GITEA_URL = "https://${config.services.gitea-container.subdomain}.${config.services.gitea-container.domain}";
         WOODPECKER_ADMIN = builtins.concatStringsSep "," cfg.admin-users;
-        WOODPECKER_GRPC_ADDR = "localhost:${toString cfg.grpc-port}";
+        # The agent and nginx connect to this address. Given a name such as localhost, the agent's gRPC
+        # also asks DNS for the name's service configuration, which /etc/hosts can't answer, so it
+        # couldn't connect while DNS wasn't answering.
+        WOODPECKER_GRPC_ADDR = "127.0.0.1:${toString cfg.grpc-port}";
       };
       environmentFile = "/preserve/woodpecker/woodpecker-combined-secrets.txt";
     };
@@ -77,7 +80,7 @@ in {
           enable = true;
           extraGroups = ["docker"];
           environment = {
-            WOODPECKER_SERVER = "localhost:${toString cfg.grpc-port}";
+            WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
             WOODPECKER_BACKEND = "docker";
           };
           environmentFile = ["/preserve/woodpecker/woodpecker-combined-secrets.txt"];
