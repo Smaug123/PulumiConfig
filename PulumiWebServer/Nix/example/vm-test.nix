@@ -836,5 +836,32 @@ in
           gitea_state = server.succeed("systemctl show --property=ActiveState --value container@gitea").strip()
           server.succeed("systemctl start container@gitea")
           assert gitea_state == "inactive", f"restarting Woodpecker left Gitea's container {gitea_state}"
+
+      # gitea-add-user may take Woodpecker's OAuth application to be gone only when Gitea lists the
+      # admin's applications without it. A listing which fails shows nothing, so the credentials must
+      # stay, and gitea-add-user must fail. This runs the unit's own script, as its user and with its
+      # environment, but with a curl which fails that listing and nothing else.
+      with subtest("gitea-add-user keeps Woodpecker's credentials when it can't list the applications"):
+          unit_env = server.succeed("systemctl -M gitea show --property=Environment --value gitea-add-user").split()
+          [unit_path] = [v.removeprefix("PATH=") for v in unit_env if v.startswith("PATH=")]
+          # The unit's PATH has no shell to search it with, but the container shares the host's store.
+          real_curl = server.succeed(f"(PATH={unit_path}; command -v curl)").strip()
+          failing_curl = (
+              "#!/bin/sh\n"
+              + "case \"$*\" in *'-X POST'*) ;; *user/applications/oauth2*) exit 22 ;; esac\n"
+              + f"exec {real_curl} \"$@\"\n"
+          )
+          server.succeed("mkdir -p /var/lib/nixos-containers/gitea/failing-curl")
+          server.succeed(f"printf %s {shlex.quote(failing_curl)} > /var/lib/nixos-containers/gitea/failing-curl/curl")
+          server.succeed("chmod -R a+rx /var/lib/nixos-containers/gitea/failing-curl")
+          credentials = oauth_credentials()
+          exit_code, output = server.execute(
+              "nixos-container run gitea -- runuser -u gitea -- env "
+              + " ".join(shlex.quote(v) for v in unit_env)
+              + f" PATH=/failing-curl:{unit_path} {add_user}"
+          )
+          server.succeed("rm -r /var/lib/nixos-containers/gitea/failing-curl")
+          assert oauth_credentials() == credentials, f"a failed listing changed Woodpecker's OAuth credentials:\n{output}"
+          assert exit_code != 0, f"gitea-add-user succeeded although it couldn't list the applications:\n{output}"
     '';
   })
