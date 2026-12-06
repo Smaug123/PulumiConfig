@@ -88,6 +88,8 @@ in {
           "--secrets-dir"
           cfg.secretsDir
         ];
+        # Without --no-block this would wait for the consumers, which wait for this unit to start.
+        ExecStartPost = "${pkgs.systemd}/bin/systemctl --no-block try-restart ${lib.escapeShellArgs consumers}";
       };
     };
 
