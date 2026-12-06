@@ -75,6 +75,8 @@ in {
     systemd.tmpfiles.rules = [
       "d ${dataDir} 0750 prometheus prometheus -"
       "Z ${dataDir} - prometheus prometheus -"
+      # Node exporter reads this from boot, but domain-expiry, which creates it, first runs later.
+      "d ${domainExpiryDir} 0755 domain-expiry domain-expiry -"
     ];
 
     # === EXPORTERS RUN ON HOST ===
