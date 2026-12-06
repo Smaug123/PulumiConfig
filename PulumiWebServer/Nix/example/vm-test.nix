@@ -387,6 +387,14 @@ in
               timeout=120,
           )
 
+      # domain-expiry looks the dates up once a day, and also soon after boot, so that a fresh machine
+      # doesn't go without them for a day. It can't reach the registries here, so it need only start.
+      with subtest("domain-expiry looks up the dates soon after boot"):
+          server.wait_until_succeeds(
+              "test \"$(systemctl show --property=InactiveExitTimestampMonotonic --value domain-expiry)\" -gt 0",
+              timeout=180,
+          )
+
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
