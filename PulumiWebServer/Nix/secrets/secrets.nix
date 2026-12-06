@@ -88,6 +88,9 @@ in {
           "--secrets-dir"
           cfg.secretsDir
         ];
+        # Without --no-block this would wait for the consumers, which wait for this unit to start.
+        # systemctl fails when it's given no units, as on a server which only backs up.
+        ExecStartPost = lib.mkIf (consumers != []) "${pkgs.systemd}/bin/systemctl --no-block try-restart ${lib.escapeShellArgs consumers}";
       };
     };
 
