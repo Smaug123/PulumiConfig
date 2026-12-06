@@ -9,6 +9,8 @@ PureGym publishes no API. These are the version 2 endpoints which its app uses, 
 clients do; PureGym turned off version 1 in 2025.
 """
 
+import difflib
+import http.client
 import json
 import os
 import time
@@ -17,12 +19,14 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Callable
+from typing import IO, Any, Callable, TypeVar
 
 # Says what this is, rather than passing itself off as PureGym's app.
 USER_AGENT = "puregym-attendance-chart/1.0 (one member's own chart of their gym's attendance)"
 ATTENDANCE_CACHE_SECONDS = 30
 GYMS_CACHE_SECONDS = 24 * 60 * 60
+# After any failure, how long to wait before asking PureGym anything again.
+RETRY_AFTER_SECONDS = 60
 # London Oval
 DEFAULT_GYM = 19
 
@@ -109,6 +113,35 @@ def api_request(api_url: str, path: str, token: Token) -> urllib.request.Request
     )
 
 
+# How asking PureGym can fail: an HTTP error status, a timeout or an unreachable server are OSErrors,
+# a response cut short is an HTTPException, and an answer which isn't what this expects is a
+# ValueError.
+UPSTREAM_ERRORS = (OSError, http.client.HTTPException, ValueError)
+
+
+class Waiting(Exception):
+    """PureGym failed recently, so it isn't being asked again yet."""
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    # urllib would send the token on to wherever a redirect points, so a redirect is an error.
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirects)
+
+T = TypeVar("T")
+
+
 class PureGym:
     """PureGym's API as one member sees it, asked no more often than the caches allow."""
 
@@ -119,9 +152,10 @@ class PureGym:
         self._token: Token | None = None
         self._gyms: tuple[float, dict[int, str]] | None = None
         self._attendance: dict[int, tuple[float, int]] = {}
+        self._failed_at: float | None = None
 
     def _send(self, request: urllib.request.Request) -> bytes:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with _OPENER.open(request, timeout=30) as response:
             body: bytes = response.read()
             return body
 
@@ -142,19 +176,38 @@ class PureGym:
         # PureGym can end a token's session before it expires: sign in again, once.
         return self._send(api_request(self._api_url, path, self._sign_in()))
 
+    def _fetch(self, path: str, parse: Callable[[bytes], T]) -> T:
+        now = self._clock()
+        if self._failed_at is not None and now - self._failed_at < RETRY_AFTER_SECONDS:
+            raise Waiting(f"PureGym failed {now - self._failed_at:.0f} seconds ago, so it isn't being asked again yet")
+        try:
+            result = parse(self._get(path))
+        except UPSTREAM_ERRORS:
+            self._failed_at = now
+            raise
+        self._failed_at = None
+        return result
+
     def gyms(self) -> dict[int, str]:
         now = self._clock()
         if self._gyms is None or now - self._gyms[0] > GYMS_CACHE_SECONDS:
-            self._gyms = (now, parse_gyms(self._get("/v2/gyms/")))
+            self._gyms = (now, self._fetch("/v2/gyms/", parse_gyms))
         return self._gyms[1]
 
     def attendance(self, gym_id: int) -> int:
         now = self._clock()
         cached = self._attendance.get(gym_id)
         if cached is None or now - cached[0] > ATTENDANCE_CACHE_SECONDS:
-            cached = (now, parse_attendance(self._get(f"/v2/gymSessions/gym?gymId={gym_id}")))
+            cached = (now, self._fetch(f"/v2/gymSessions/gym?gymId={gym_id}", parse_attendance))
             self._attendance[gym_id] = cached
         return cached[1]
+
+
+def _gym_id(text: str) -> int | None:
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 def respond(puregym: PureGym, path: str, query: dict[str, list[str]]) -> tuple[int, str]:
@@ -166,45 +219,57 @@ def respond(puregym: PureGym, path: str, query: dict[str, list[str]]) -> tuple[i
         ids, names = query.get("gym_id", []), query.get("gym_name", [])
         if len(ids) + len(names) > 1:
             return 400, "Send at most one gym_id or gym_name\n"
+        note = ""
         if names:
-            matches = [gym_id for gym_id, name in puregym.gyms().items() if name.casefold() == names[0].casefold()]
-            if not matches:
-                return 404, f"No gym is called {names[0]}\n"
-            gym_id = matches[0]
+            gyms = puregym.gyms()
+            by_name = {name.casefold(): gym_id for gym_id, name in gyms.items()}
+            closest = difflib.get_close_matches(names[0].casefold(), by_name, n=1)
+            if not closest:
+                return 404, f"No gym is called anything like {names[0]}\n"
+            gym_id = by_name[closest[0]]
+            if closest[0] != names[0].casefold():
+                note = f"No gym is called {names[0]}, so this is the closest: {gyms[gym_id]}\n"
         elif ids:
-            if not ids[0].isdigit():
+            parsed = _gym_id(ids[0])
+            if parsed is None:
                 return 400, "gym_id must be a number\n"
-            gym_id = int(ids[0])
+            gym_id = parsed
         else:
             gym_id = DEFAULT_GYM
         name = puregym.gyms().get(gym_id)
         if name is None:
             return 404, f"No gym has ID {gym_id}\n"
-        return 200, f"{puregym.attendance(gym_id)} people are in {name}\n"
+        return 200, f"{note}{puregym.attendance(gym_id)} people are in {name}\n"
 
     if path == "/fullness-prometheus":
         ids = query.get("gym_id", [])
-        if not ids or not all(i.isdigit() for i in ids):
+        gym_ids = [gym_id for gym_id in map(_gym_id, ids) if gym_id is not None]
+        if not ids or len(gym_ids) != len(ids):
             return 400, "Send one or more gym_id, each a number\n"
         gyms = puregym.gyms()
-        unknown = [i for i in ids if int(i) not in gyms]
+        unknown = [str(gym_id) for gym_id in gym_ids if gym_id not in gyms]
         if unknown:
             return 404, f"No gyms have these IDs: {' '.join(unknown)}\n"
-        return 200, prometheus_text([(gyms[int(i)], puregym.attendance(int(i))) for i in ids])
+        return 200, prometheus_text([(gyms[gym_id], puregym.attendance(gym_id)) for gym_id in gym_ids])
 
     return 404, "Endpoints: /fullness /fullness-prometheus /gym-mapping\n"
+
+
+def answer(puregym: PureGym, path: str, query: dict[str, list[str]]) -> tuple[int, str]:
+    """As respond, but with PureGym's failures as answers rather than exceptions."""
+    try:
+        return respond(puregym, path, query)
+    except Waiting as e:
+        return 503, f"{e}\n"
+    except UPSTREAM_ERRORS as e:
+        return 502, f"PureGym's API failed: {e}\n"
 
 
 def handler(puregym: PureGym) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             url = urllib.parse.urlparse(self.path)
-            try:
-                status, text = respond(puregym, url.path, urllib.parse.parse_qs(url.query))
-            # An HTTP error, a timeout or an unreachable server are all OSErrors, and an answer
-            # which isn't what this expects is a ValueError.
-            except (OSError, ValueError) as e:
-                status, text = 502, f"PureGym's API failed: {e}\n"
+            status, text = answer(puregym, url.path, urllib.parse.parse_qs(url.query))
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
