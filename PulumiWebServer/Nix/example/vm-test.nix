@@ -835,5 +835,15 @@ in
           assert result == "success", f"gitea-add-user's result was {result}"
           assert oauth_credentials() == credentials, "a changed password lost Woodpecker's OAuth credentials"
           assert (status_with(new_password), status_with(old_password)) == (200, 401), "the password didn't change"
+
+      # Woodpecker signs in through Gitea, but restarting Woodpecker mustn't start a Gitea which was
+      # stopped on purpose, such as for maintenance.
+      with subtest("restarting Woodpecker leaves a stopped Gitea stopped"):
+          server.succeed("systemctl stop container@gitea")
+          server.succeed("systemctl restart woodpecker-server woodpecker-agent-docker-agent")
+          server.wait_until_succeeds("test -z \"$(systemctl list-jobs --no-legend)\"", timeout=300)
+          gitea_state = server.succeed("systemctl show --property=ActiveState --value container@gitea").strip()
+          server.succeed("systemctl start container@gitea")
+          assert gitea_state == "inactive", f"restarting Woodpecker left Gitea's container {gitea_state}"
     '';
   })

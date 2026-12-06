@@ -68,8 +68,7 @@ in {
     };
 
     # The server runs as a dynamic user, whose state systemd keeps under /var/lib/private. The
-    # agent is stopped with it, since restarting the agent starts woodpecker-secret, and with it
-    # Gitea's container.
+    # agent is stopped with it, since it can do nothing while the server is stopped.
     services.backups.sources.woodpecker = {
       paths = ["/var/lib/private/woodpecker-server"];
       units = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
@@ -92,8 +91,9 @@ in {
     systemd.services.woodpecker-secret = {
       description = "ensure woodpecker secrets are in place";
       wantedBy = ["multi-user.target" "woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
+      # Gitea's container writes the OAuth credentials which this waits for. It starts at boot by
+      # itself, so this doesn't start it too, which would undo stopping it on purpose.
       after = ["container@gitea.service"];
-      wants = ["container@gitea.service"];
       before = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
       script = builtins.readFile ./secrets.sh;
       serviceConfig = {
