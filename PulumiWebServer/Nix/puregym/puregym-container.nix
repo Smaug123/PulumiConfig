@@ -31,6 +31,16 @@ in {
       description = lib.mdDoc "PureGym port inside container";
       default = 1735;
     };
+    authUrl = lib.mkOption {
+      type = lib.types.str;
+      description = lib.mdDoc "Where to sign in to PureGym's API";
+      default = "https://auth.puregym.com/connect/token";
+    };
+    apiUrl = lib.mkOption {
+      type = lib.types.str;
+      description = lib.mdDoc "PureGym's API, without a trailing slash";
+      default = "https://capi.puregym.com/api";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -154,6 +164,8 @@ in {
             PUREGYM_CLIENT = "${puregym-client}/bin/PureGym.App";
             PUREGYM_PORT = toString cfg.port;
             PUREGYM_TOKEN_PATH = tokenPath;
+            PUREGYM_AUTH_URL = cfg.authUrl;
+            PUREGYM_API_URL = cfg.apiUrl;
           };
         };
 
