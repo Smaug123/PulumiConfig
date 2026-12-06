@@ -39,7 +39,6 @@ in {
       wantedBy = ["multi-user.target"];
       before =
         lib.optionals config.services.gitea-container.enable [
-          "gitea-db-password.service"
           "container@gitea.service"
         ]
         ++ lib.optionals config.services.miniflux-container.enable [
@@ -88,10 +87,6 @@ in {
       };
     };
 
-    systemd.services.gitea-db-password = lib.mkIf config.services.gitea-container.enable {
-      after = ["json-secrets.service"];
-      wants = ["json-secrets.service"];
-    };
     systemd.services.miniflux-db-password = lib.mkIf config.services.miniflux-container.enable {
       after = ["json-secrets.service"];
       wants = ["json-secrets.service"];
