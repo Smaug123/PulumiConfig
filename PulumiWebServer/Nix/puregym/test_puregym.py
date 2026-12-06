@@ -1,8 +1,11 @@
 """Property tests for reading PureGym's API and describing what to send it."""
 
 import email.message
+import http.client
+import http.server
 import json
 import re
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +18,7 @@ from puregym import (
     USER_AGENT,
     PureGym,
     Token,
+    answer,
     api_request,
     label,
     parse_attendance,
@@ -258,3 +262,113 @@ def test_fullness_finds_a_gym_by_id_or_name(clock: Clock) -> None:
     assert respond(api, "/fullness", {"gym_id": ["7"], "gym_name": ["Leeds"]})[0] == 400
     assert respond(api, "/gym-mapping", {}) == (200, "19: London Oval\n7: Leeds\n")
     assert respond(api, "/elsewhere", {})[0] == 404
+
+
+class Failing(Recorded):
+    """Recorded, but every request fails as this says until it's told to stop."""
+
+    def __init__(self, clock: Clock, failure: Exception) -> None:
+        super().__init__(clock, {19: "London Oval"}, {19: 5})
+        self.failure: Exception | None = failure
+
+    def _send(self, request: urllib.request.Request) -> bytes:
+        if self.failure is not None:
+            self.requests.append(request.full_url)
+            raise self.failure
+        return super()._send(request)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.HTTPError("https://api.example/", 429, "Too Many Requests", email.message.Message(), None),
+        urllib.error.URLError("unreachable"),
+        http.client.IncompleteRead(b"{", 10),
+        ValueError("not JSON"),
+    ],
+)
+def test_waits_a_minute_after_a_failure_before_asking_again(clock: Clock, failure: Exception) -> None:
+    api = Failing(clock, failure)
+    assert answer(api, "/fullness-prometheus", {"gym_id": ["19"]})[0] == 502
+    asked = len(api.requests)
+    clock.now += 59
+    assert answer(api, "/fullness-prometheus", {"gym_id": ["19"]})[0] == 503
+    assert len(api.requests) == asked
+    api.failure = None
+    clock.now += 2
+    assert answer(api, "/fullness-prometheus", {"gym_id": ["19"]}) == (200, 'fullness{label="London Oval"} 5\n')
+
+
+@pytest.mark.parametrize("bad", ["²", "x", "", "19.0"])
+def test_a_gym_id_which_isn_t_a_number_is_a_bad_request_without_asking_puregym(clock: Clock, bad: str) -> None:
+    api = Recorded(clock, {19: "London Oval"}, {19: 5})
+    assert answer(api, "/fullness-prometheus", {"gym_id": [bad]})[0] == 400
+    assert answer(api, "/fullness", {"gym_id": [bad]})[0] == 400
+    assert api.requests == []
+
+
+def test_a_gym_id_parses_as_python_reads_numbers(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval"}, {19: 5})
+    assert answer(api, "/fullness", {"gym_id": ["+19"]}) == (200, "5 people are in London Oval\n")
+
+
+def test_a_misspelt_gym_name_finds_the_closest_gym_and_says_so(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval", 7: "Leeds"}, {19: 5, 7: 2})
+    status, text = answer(api, "/fullness", {"gym_name": ["London Ovl"]})
+    assert status == 200
+    assert text == "No gym is called London Ovl, so this is the closest: London Oval\n5 people are in London Oval\n"
+    assert answer(api, "/fullness", {"gym_name": ["Zzzzzz"]})[0] == 404
+
+
+class Recording(http.server.BaseHTTPRequestHandler):
+    """Answers a sign-in with a token, and redirects every other request to `elsewhere`."""
+
+    elsewhere = ""
+    seen: list[tuple[str, str | None]] = []
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"access_token": "secret-token", "expires_in": 3600}).encode())
+
+    def do_GET(self) -> None:
+        type(self).seen.append((self.path, self.headers.get("Authorization")))
+        if type(self).elsewhere:
+            self.send_response(302)
+            self.send_header("Location", type(self).elsewhere + self.path)
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"TotalPeopleInGym": 1}).encode())
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_the_token_never_follows_a_redirect() -> None:
+    class Origin(Recording):
+        seen: list[tuple[str, str | None]] = []
+
+    class Elsewhere(Recording):
+        seen: list[tuple[str, str | None]] = []
+
+    servers = [http.server.HTTPServer(("127.0.0.1", 0), handler) for handler in (Origin, Elsewhere)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin, elsewhere = (f"http://127.0.0.1:{server.server_address[1]}" for server in servers)
+    Origin.elsewhere = elsewhere
+    try:
+        api = PureGym(f"{origin}/connect/token", f"{origin}/api", "member@example.com", "12345678")
+        try:
+            api.attendance(19)
+            refused = None
+        except urllib.error.HTTPError as e:
+            refused = e.code
+        assert Elsewhere.seen == [], "the token reached another server"
+        assert Origin.seen == [("/api/v2/gymSessions/gym?gymId=19", "Bearer secret-token")]
+        assert refused == 302
+    finally:
+        for server in servers:
+            server.shutdown()
