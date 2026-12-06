@@ -806,33 +806,10 @@
         "uid": "grafana"
       },
       "gridPos": {
-        "h": 3,
-        "w": 24,
-        "x": 0,
-        "y": 32
-      },
-      "id": 1,
-      "targets": [
-        {
-          "datasource": {
-            "type": "datasource",
-            "uid": "grafana"
-          },
-          "refId": "A"
-        }
-      ],
-      "type": "welcome"
-    },
-    {
-      "datasource": {
-        "type": "datasource",
-        "uid": "grafana"
-      },
-      "gridPos": {
         "h": 15,
         "w": 12,
         "x": 0,
-        "y": 35
+        "y": 32
       },
       "id": 3,
       "links": [],
@@ -871,7 +848,7 @@
         "h": 15,
         "w": 12,
         "x": 12,
-        "y": 35
+        "y": 32
       },
       "id": 4,
       "links": [],
