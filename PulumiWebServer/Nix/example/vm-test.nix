@@ -96,8 +96,6 @@ in
       # Metrics, and Grafana's sessions and preferences: its dashboards are in the configuration.
       "/preserve/prometheus"
       "/preserve/grafana"
-      # PureGym's sign-in token, which it fetches again.
-      "/run/puregym"
     ];
     backedUp = lib.concatMap (source: source.paths) (lib.attrValues s.backups.sources);
     writableMounts = lib.concatMap (container:

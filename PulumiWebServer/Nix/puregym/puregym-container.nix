@@ -2,7 +2,6 @@
   config,
   pkgs,
   lib,
-  puregym-client,
   primaryInterface,
   ...
 }: let
@@ -10,9 +9,6 @@
   # Container networking
   hostAddress = "192.168.100.1";
   containerAddress = "192.168.100.5";
-  # Token path on host (transient, survives container restarts but not host reboots)
-  hostTokenDir = "/run/puregym";
-  tokenPath = "/run/puregym/token";
 in {
   options.services.puregym-container = {
     enable = lib.mkEnableOption "PureGym attendance tracking (containerised)";
@@ -60,11 +56,6 @@ in {
       externalInterface = primaryInterface;
     };
 
-    # Create transient token directory on host (survives container restarts, cleared on host reboot)
-    systemd.tmpfiles.rules = [
-      "d ${hostTokenDir} 0750 puregym puregym -"
-    ];
-
     # Secrets are managed by json-secrets and bind-mounted into the container.
 
     containers.puregym = {
@@ -80,18 +71,6 @@ in {
         };
         "/run/secrets/puregym_pin" = {
           hostPath = "/run/secrets/puregym_pin";
-          isReadOnly = true;
-        };
-        # Token directory: writable, persists across container restarts (but not host reboots)
-        ${hostTokenDir} = {
-          hostPath = hostTokenDir;
-          isReadOnly = false;
-        };
-        # Mount the entire nix store so the .NET runtime can access all its dependencies.
-        # Unlike Rust binaries which are statically linked, .NET apps have many runtime
-        # dependencies (ICU, CoreCLR, etc.) that live in separate store paths.
-        "/nix/store" = {
-          hostPath = "/nix/store";
           isReadOnly = true;
         };
       };
@@ -114,45 +93,11 @@ in {
         };
         users.groups.puregym.gid = 986;
 
-        systemd.services.puregym-refresh-auth = {
-          description = "puregym-refresh-auth";
-          wantedBy = ["multi-user.target"];
-          after = ["network-online.target"];
-          wants = ["network-online.target"];
-          path = [puregym-client];
-          script = builtins.readFile ./refresh-auth.sh;
-          unitConfig = {
-            # Skip auth if token already exists (e.g., container restart with valid token)
-            # The monthly timer ignores this condition, so scheduled refreshes still work
-            ConditionPathExists = "!${tokenPath}";
-          };
-          serviceConfig = {
-            Restart = "no";
-            Type = "oneshot";
-            User = "puregym";
-            Group = "puregym";
-          };
-          environment = {
-            PUREGYM = "${puregym-client}/bin/PureGym.App";
-            PUREGYM_TOKEN_PATH = tokenPath;
-          };
-        };
-
-        systemd.timers.puregym-refresh-auth = {
-          wantedBy = ["timers.target"];
-          partOf = ["puregym-refresh-auth.service"];
-          timerConfig = {
-            OnCalendar = "monthly";
-            Unit = "puregym-refresh-auth.service";
-          };
-        };
-
+        # Signs in to PureGym's API when it's first asked for a gym's attendance, and keeps the
+        # token in memory until it expires.
         systemd.services.puregym-server = {
           description = "puregym-server";
           wantedBy = ["multi-user.target"];
-          # Use 'wants' not 'requires': server can start with existing token even if auth was skipped
-          wants = ["puregym-refresh-auth.service"];
-          after = ["puregym-refresh-auth.service"];
           serviceConfig = {
             Restart = "always";
             Type = "exec";
@@ -161,11 +106,11 @@ in {
             ExecStart = "${pkgs.python3}/bin/python ${./puregym.py}";
           };
           environment = {
-            PUREGYM_CLIENT = "${puregym-client}/bin/PureGym.App";
             PUREGYM_PORT = toString cfg.port;
-            PUREGYM_TOKEN_PATH = tokenPath;
             PUREGYM_AUTH_URL = cfg.authUrl;
             PUREGYM_API_URL = cfg.apiUrl;
+            PUREGYM_EMAIL_FILE = "/run/secrets/puregym_email";
+            PUREGYM_PIN_FILE = "/run/secrets/puregym_pin";
           };
         };
 
