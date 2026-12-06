@@ -706,5 +706,38 @@ in
           # Miniflux must still work when it next starts, as it does after each backup.
           server.succeed("systemctl restart container@miniflux")
           server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
+
+      # The admin's password is whatever the secrets say, even once it has been changed. gitea-add-user
+      # checks Woodpecker's OAuth application with that password, so changing it mustn't lose the
+      # application's credentials either.
+      with subtest("gitea-add-user applies a changed admin password and keeps Woodpecker's credentials"):
+          def oauth_credentials() -> str:
+              return server.succeed(
+                  "nixos-container run gitea -- cat /preserve/gitea/data/woodpecker-oauth-id /preserve/gitea/data/woodpecker-oauth-secret"
+              )
+
+          credentials = oauth_credentials()
+          admin = server.succeed("cat /run/secrets/gitea_admin_username").strip()
+          old_password = server.succeed("cat /run/secrets/gitea_admin_password").strip()
+          new_password = "rotated-admin-password"
+          age = "${pkgs.age}/bin/age"
+          server.succeed(
+              f"{age} --decrypt --identity /etc/age-key.txt /etc/secrets.json.age "
+              + f"| {jq} --arg password {new_password} '.gitea.admin_password = $password' "
+              + f"| {age} --recipient \"$(${pkgs.age}/bin/age-keygen -y /etc/age-key.txt)\" --output /etc/secrets.json.age.new"
+          )
+          server.succeed("mv /etc/secrets.json.age.new /etc/secrets.json.age")
+          server.succeed("systemctl restart json-secrets")
+          # Gitea's container restarts each night for the backup, which runs gitea-add-user again.
+          server.succeed("systemctl restart container@gitea")
+          server.wait_until_succeeds(
+              "test \"$(systemctl -M gitea show --property=ExecMainExitTimestampMonotonic --value gitea-add-user)\" != 0",
+              timeout=600,
+          )
+          result = server.succeed("systemctl -M gitea show --property=Result --value gitea-add-user").strip()
+          assert result == "success", f"gitea-add-user's result was {result}"
+          assert oauth_credentials() == credentials, "gitea-add-user replaced or deleted Woodpecker's OAuth credentials"
+          server.succeed(f"curl --fail --silent --user {shlex.quote(f'{admin}:{new_password}')} {gitea_api}/user")
+          server.fail(f"curl --fail --silent --user {shlex.quote(f'{admin}:{old_password}')} {gitea_api}/user")
     '';
   })
