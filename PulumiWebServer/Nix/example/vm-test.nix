@@ -213,6 +213,19 @@ in
           for c in containers:
               server.wait_for_unit(f"container@{c}.service")
 
+      # systemd can't start a unit whose file it can't use, and refuses a whole systemctl command
+      # which names one, so no unit on the host or in any container may have such a file.
+      with subtest("every unit's file is one systemd can use"):
+          def unusable_units(machine_flag: str) -> list[str]:
+              return server.succeed(
+                  f"systemctl {machine_flag} list-units --all --plain --no-legend "
+                  + "--state=bad-setting,error | cut -d' ' -f1"
+              ).split()
+
+          unusable = {flag or "host": unusable_units(flag) for flag in [""] + [f"-M {c}" for c in containers]}
+          unusable = {machine: units for machine, units in unusable.items() if units}
+          assert not unusable, f"units whose files systemd can't use: {unusable}"
+
       with subtest("the public interface gets the droplet's addresses"):
           server.wait_for_unit("network-addresses-public.service")
           addresses = server.succeed("ip -o addr show dev public")
