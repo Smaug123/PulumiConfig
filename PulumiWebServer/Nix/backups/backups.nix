@@ -326,6 +326,8 @@
         # TYPE backup_last_success_timestamp_seconds gauge
         backup_last_success_timestamp_seconds $captured
         EOF
+        # Node exporter runs as another user.
+        chmod 0644 ${metrics}/backups.prom.new
         mv ${metrics}/backups.prom.new ${metrics}/backups.prom
       '';
   };

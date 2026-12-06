@@ -445,8 +445,10 @@ in
               + f"| {jq} --exit-status '.data.result | length == 1'",
               timeout=300,
           )
-          ages = [float(result["value"][1]) for result in prometheus_query(backup_age_expr)]
-          assert len(ages) == 1 and 0 <= ages[0] < 1, f"the dashboard shows the backup's age as {ages} hours"
+          # Each result is the time at which Prometheus evaluated the query, and the value then.
+          [(evaluated, age)] = [(float(r["value"][0]), float(r["value"][1])) for r in prometheus_query(backup_age_expr)]
+          expected_age = (evaluated - first_backup_time) / 3600
+          assert abs(age - expected_age) < 1e-6, f"the dashboard shows the backup's age as {age} hours, not {expected_age}"
           # Without its complete tag, the snapshot mustn't be restored as the latest, nor by naming it.
           # Changing a snapshot's tags gives it a new ID.
           def latest_snapshot() -> str:
