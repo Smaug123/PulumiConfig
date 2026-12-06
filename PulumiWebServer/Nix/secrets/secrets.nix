@@ -40,12 +40,6 @@
     ]
     ++ lib.optionals config.services.grafana-container.enable [
       "container@grafana.service"
-    ]
-    ++ lib.optionals config.services.prometheus-container.enable [
-      "container@prometheus.service"
-    ]
-    ++ lib.optionals config.services.syncthing-container.enable [
-      "container@syncthing.service"
     ];
 in {
   options.services.json-secrets = {
@@ -127,14 +121,6 @@ in {
       wants = ["json-secrets.service"];
     };
     systemd.services."container@grafana" = lib.mkIf config.services.grafana-container.enable {
-      after = ["json-secrets.service"];
-      wants = ["json-secrets.service"];
-    };
-    systemd.services."container@prometheus" = lib.mkIf config.services.prometheus-container.enable {
-      after = ["json-secrets.service"];
-      wants = ["json-secrets.service"];
-    };
-    systemd.services."container@syncthing" = lib.mkIf config.services.syncthing-container.enable {
       after = ["json-secrets.service"];
       wants = ["json-secrets.service"];
     };
