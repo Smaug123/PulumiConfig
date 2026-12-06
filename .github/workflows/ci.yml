@@ -14,8 +14,6 @@ jobs:
         uses: actions/checkout@v6
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Run Alejandra
         run: nix develop .#ci --command alejandra --check .
 
@@ -27,8 +25,6 @@ jobs:
         name: Checkout
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Run ShellCheck
         run: nix develop .#ci --command bash -c "find . -type f -name '*.sh' | xargs shellcheck"
 
@@ -39,8 +35,6 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Run link checker
         run: nix develop .#ci --command lychee README.md
 
@@ -51,8 +45,6 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Evaluate the example server
         run: nix eval --raw ./PulumiWebServer/Nix#nixosConfigurations.example.config.system.build.toplevel.drvPath
       - name: Evaluate a server which backs up files but has no PostgreSQL
@@ -66,8 +58,12 @@ jobs:
       # The installer gives Nix the runner's KVM by default, which the test's VMs need.
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
+      # The cache is public, so reading it needs no token.
+      - name: Read from the Cachix cache
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: smaug123
+          skipPush: true
       - name: Run the example server in a VM
         run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.example-vm
 
@@ -78,12 +74,35 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
-      - name: Enable Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@b8276522d77f21bf19d3574e5bc99186a6c7aa6c
       - name: Type-check
         run: nix develop .#ci --command mypy --strict dns-sync provision
       - name: Run the tests
         run: nix develop .#ci --command pytest dns-sync provision
+
+  # Pushes what the VM test runs, so that later runs download the servers' own software, such as
+  # robocop, rather than build it. Cachix leaves out what cache.nixos.org has, and the driver's
+  # closure doesn't include what only building needs, such as the Rust toolchain.
+  push-cache:
+    name: Push the example servers to the Cachix cache
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Holds the token which can write to the cache, and runs only on main.
+    environment: main-deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
+      - name: Use the Cachix cache
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: smaug123
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # Otherwise it would push everything built, including what only building needs.
+          skipPush: true
+      - name: Build the VM test's driver
+        run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.example-vm.driver
+      - name: Push the driver's closure
+        run: cachix push smaug123 ./result
 
   all-required-checks-complete:
     needs: [check-nix-format, shellcheck, linkcheck, nix-eval, nix-vm-test, python]
