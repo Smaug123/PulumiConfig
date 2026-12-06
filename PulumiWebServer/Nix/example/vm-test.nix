@@ -293,6 +293,35 @@ in
                   print_failures(f"-M {c}")
           assert not failures, f"sites without a working backend: {failures}"
 
+      # Grafana shows a panel whose type it lacks as an error, so every panel of every dashboard
+      # which it has loaded must be of a type it has.
+      with subtest("every dashboard's panels are of types Grafana has"):
+          grafana = "http://192.168.100.7:${toString s.grafana-container.port}/api"
+          curl_grafana = "curl --fail --silent --user \"admin:$(cat /run/secrets/grafana_admin_password)\""
+          # Grafana loads the provisioned dashboards after it starts serving.
+          server.wait_until_succeeds(
+              f"test \"$({curl_grafana} '{grafana}/search?type=dash-db' | ${pkgs.jq}/bin/jq length)\" "
+              + "-eq \"$(ls /etc/grafana-dashboards/*.json | wc -l)\"",
+              timeout=300,
+          )
+
+          def grafana_get(path: str):
+              return json.loads(server.succeed(f"{curl_grafana} '{grafana}{path}'"))
+
+          def panels(panel_list: list[dict]) -> list[dict]:
+              # A row holds its collapsed panels.
+              return [q for p in panel_list for q in [p] + panels(p.get("panels", []))]
+
+          panel_types = {plugin["id"] for plugin in grafana_get("/plugins?type=panel")}
+          missing = [
+              (found["title"], panel.get("title"), panel["type"])
+              for found in grafana_get("/search?type=dash-db")
+              for panel in panels(grafana_get(f"/dashboards/uid/{found['uid']}")["dashboard"]["panels"])
+              # Rows are part of Grafana itself rather than a panel plugin.
+              if panel["type"] != "row" and panel["type"] not in panel_types
+          ]
+          assert not missing, f"panels of types Grafana lacks, as (dashboard, panel, type): {missing}"
+
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
