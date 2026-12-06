@@ -359,6 +359,17 @@ in
               timeout=120,
           )
 
+      # Node exporter serves the metrics which services write into its textfile directories, and
+      # reports an error on every scrape if it can't read one of them, even before anything has
+      # been written there.
+      with subtest("node exporter can read every textfile directory"):
+          server.wait_for_unit("prometheus-node-exporter.service")
+          metrics = server.succeed(
+              "curl --fail --silent http://192.168.100.1:${toString s.prometheus-container.node-exporter-port}/metrics"
+          )
+          [scrape_error] = [line for line in metrics.splitlines() if line.startswith("node_textfile_scrape_error ")]
+          assert scrape_error == "node_textfile_scrape_error 0", f"node exporter reports {scrape_error}"
+
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
