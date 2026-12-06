@@ -58,14 +58,25 @@ if [ -n "$WOODPECKER_OAUTH_REDIRECT" ]; then
   # Check if OAuth app already exists (by checking if we have stored credentials)
   if [ -f "$OAUTH_ID_FILE" ] && [ -f "$OAUTH_SECRET_FILE" ]; then
     EXISTING_ID=$(cat "$OAUTH_ID_FILE")
-    # Verify the app still exists in Gitea
-    if curl -sf -u "${GITEA_ADMIN_USERNAME}:${PASSWORD}" \
-         "${GITEA_API}/user/applications/oauth2" | jq -e ".[] | select(.client_id == \"${EXISTING_ID}\")" >/dev/null 2>&1; then
-      echo "Woodpecker OAuth app already exists with client_id: ${EXISTING_ID}"
-    else
-      # Stored credentials are stale, remove them so we create a new app
-      rm -f "$OAUTH_ID_FILE" "$OAUTH_SECRET_FILE"
+    # Only a listing which Gitea gave, and which lacks the app, shows that the app is gone.
+    if ! APPS=$(curl -sf -u "${GITEA_ADMIN_USERNAME}:${PASSWORD}" "${GITEA_API}/user/applications/oauth2"); then
+      echo "Couldn't list the OAuth apps, so keeping the stored credentials"
+      exit 1
     fi
+    echo "$APPS" | jq -e --arg id "$EXISTING_ID" 'any(.[]; .client_id == $id)' >/dev/null
+    case $? in
+      0)
+        echo "Woodpecker OAuth app already exists with client_id: ${EXISTING_ID}"
+        ;;
+      1)
+        # Stored credentials are stale, remove them so we create a new app
+        rm -f "$OAUTH_ID_FILE" "$OAUTH_SECRET_FILE"
+        ;;
+      *)
+        echo "Couldn't read the OAuth apps, so keeping the stored credentials"
+        exit 1
+        ;;
+    esac
   fi
 
   # Create the OAuth app if we don't have valid credentials
