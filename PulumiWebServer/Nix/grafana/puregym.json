@@ -24,7 +24,7 @@
     {
       "datasource": {
         "type": "prometheus",
-        "uid": "P40645DF18AF953B4"
+        "uid": "prometheus"
       },
       "fieldConfig": {
         "defaults": {
@@ -107,7 +107,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "P40645DF18AF953B4"
+            "uid": "prometheus"
           },
           "disableTextWrap": false,
           "editorMode": "builder",
