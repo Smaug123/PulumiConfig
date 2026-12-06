@@ -348,6 +348,34 @@ in
           ]
           assert not missing, f"panels of types Grafana lacks, as (dashboard, panel, type): {missing}"
 
+      # A panel whose datasource Grafana lacks shows no data.
+      with subtest("every datasource which the dashboards use exists"):
+          def datasource_uids(x: object) -> set[str]:
+              uids: set[str] = set()
+              if isinstance(x, dict):
+                  ref = x.get("datasource")
+                  if isinstance(ref, dict) and "uid" in ref:
+                      uids.add(ref["uid"])
+                  for v in x.values():
+                      uids |= datasource_uids(v)
+              elif isinstance(x, list):
+                  for v in x:
+                      uids |= datasource_uids(v)
+              return uids
+
+          # Grafana's own datasources, which nothing provisions.
+          built_in = {"grafana", "-- Grafana --", "-- Mixed --", "-- Dashboard --"}
+          existing = {datasource["uid"] for datasource in grafana_get("/datasources")}
+          missing_datasources = sorted(
+              (found["title"], uid)
+              for found in grafana_get("/search?type=dash-db")
+              for uid in datasource_uids(grafana_get(f"/dashboards/uid/{found['uid']}")["dashboard"])
+              if uid not in built_in and uid not in existing
+          )
+          assert not missing_datasources, (
+              f"datasources which dashboards use but Grafana lacks, as (dashboard, uid): {missing_datasources}"
+          )
+
       # The agent can only run pipelines once it has connected to the server, which records when it
       # last heard from each agent.
       with subtest("the Woodpecker agent connects to the server"):

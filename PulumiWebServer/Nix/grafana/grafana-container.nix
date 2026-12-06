@@ -134,6 +134,9 @@ in {
                 datasources = [
                   {
                     name = "prometheus ${cfg.domain}";
+                    # The dashboards refer to it by this. Without one, Grafana derives the UID from the
+                    # name, which includes the domain.
+                    uid = "prometheus";
                     type = "prometheus";
                     url = cfg.prometheusUrl;
                     access = "proxy";
