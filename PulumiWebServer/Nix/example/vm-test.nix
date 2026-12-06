@@ -107,6 +107,10 @@ in
         else mountPoint) (lib.filterAttrs (_: mount: !mount.isReadOnly) container.bindMounts)) (lib.attrValues cfg.containers);
     unbackedMounts = builtins.filter (path: !(builtins.elem path (backedUp ++ notBackedUp))) writableMounts;
 
+    # The example asks for Let's Encrypt's staging server, so that trying it out can't use up the
+    # production server's rate limits. Every certificate must come from there.
+    productionCerts = builtins.attrNames (lib.filterAttrs (_: cert: cert.server != "https://acme-staging-v02.api.letsencrypt.org/directory") cfg.security.acme.certs);
+
     # The services which read the secrets: the containers which a secret is mounted into, and these on
     # the host, which aren't taken from the configuration under test. Woodpecker's server and agent
     # read the secrets through the environment file which woodpecker-secret makes from them.
@@ -206,7 +210,8 @@ in
     assert lib.assertMsg (missingContainers == []) "containers the example's services should run, but don't: ${toString missingContainers}";
     assert lib.assertMsg (unexpectedSites == []) "sites the test doesn't list as serving files or proxied: ${toString unexpectedSites}";
     assert lib.assertMsg (missingBackupSources == []) "services whose data the example should back up, but doesn't: ${toString missingBackupSources}";
-    assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}"; ''
+    assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}";
+    assert lib.assertMsg (productionCerts == []) "certificates which don't come from Let's Encrypt's staging server: ${toString productionCerts}"; ''
       import json
       import shlex
 
@@ -366,6 +371,34 @@ in
           ]
           assert not missing, f"panels of types Grafana lacks, as (dashboard, panel, type): {missing}"
 
+      # A panel whose datasource Grafana lacks shows no data.
+      with subtest("every datasource which the dashboards use exists"):
+          def datasource_uids(x: object) -> set[str]:
+              uids: set[str] = set()
+              if isinstance(x, dict):
+                  ref = x.get("datasource")
+                  if isinstance(ref, dict) and "uid" in ref:
+                      uids.add(ref["uid"])
+                  for v in x.values():
+                      uids |= datasource_uids(v)
+              elif isinstance(x, list):
+                  for v in x:
+                      uids |= datasource_uids(v)
+              return uids
+
+          # Grafana's own datasources, which nothing provisions.
+          built_in = {"grafana", "-- Grafana --", "-- Mixed --", "-- Dashboard --"}
+          existing = {datasource["uid"] for datasource in grafana_get("/datasources")}
+          missing_datasources = sorted(
+              (found["title"], uid)
+              for found in grafana_get("/search?type=dash-db")
+              for uid in datasource_uids(grafana_get(f"/dashboards/uid/{found['uid']}")["dashboard"])
+              if uid not in built_in and uid not in existing
+          )
+          assert not missing_datasources, (
+              f"datasources which dashboards use but Grafana lacks, as (dashboard, uid): {missing_datasources}"
+          )
+
       # The agent can only run pipelines once it has connected to the server, which records when it
       # last heard from each agent.
       with subtest("the Woodpecker agent connects to the server"):
@@ -375,6 +408,14 @@ in
           server.wait_until_succeeds(
               f"test \"$({agents_query} 'SELECT COUNT(*) FROM agents WHERE last_contact > 0')\" -gt 0",
               timeout=120,
+          )
+
+      # domain-expiry looks the dates up once a day, and also soon after boot, so that a fresh machine
+      # doesn't go without them for a day. It can't reach the registries here, so it need only start.
+      with subtest("domain-expiry looks up the dates soon after boot"):
+          server.wait_until_succeeds(
+              "test \"$(systemctl show --property=InactiveExitTimestampMonotonic --value domain-expiry)\" -gt 0",
+              timeout=180,
           )
 
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
