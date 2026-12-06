@@ -10,6 +10,43 @@
     pkgs.writers.writePython3Bin "deploy-secrets"
     {libraries = ps: [ps.bcrypt];}
     (builtins.readFile ./deploy-secrets.py);
+
+  # The units which read the secrets. They start after the secrets are written, and those which are
+  # running restart whenever the secrets are written again, so that none keeps an old value.
+  consumers =
+    lib.optionals config.services.gitea-container.enable [
+      "container@gitea.service"
+    ]
+    ++ lib.optionals config.services.miniflux-container.enable [
+      "miniflux-db-password.service"
+      "container@miniflux.service"
+    ]
+    ++ lib.optionals config.services.woodpecker-config.enable [
+      "woodpecker-secret.service"
+      "woodpecker-server.service"
+      "woodpecker-agent-docker-agent.service"
+    ]
+    ++ lib.optionals config.services.radicale-container.enable [
+      "container@radicale.service"
+    ]
+    ++ lib.optionals config.services.puregym-container.enable [
+      "container@puregym.service"
+    ]
+    ++ lib.optionals config.services.robocop-container.enable [
+      "container@robocop.service"
+    ]
+    ++ lib.optionals config.services.onatrain-container.enable [
+      "container@onatrain.service"
+    ]
+    ++ lib.optionals config.services.grafana-container.enable [
+      "container@grafana.service"
+    ]
+    ++ lib.optionals config.services.prometheus-container.enable [
+      "container@prometheus.service"
+    ]
+    ++ lib.optionals config.services.syncthing-container.enable [
+      "container@syncthing.service"
+    ];
 in {
   options.services.json-secrets = {
     enable = lib.mkEnableOption "JSON-based secrets management";
@@ -37,40 +74,7 @@ in {
     systemd.services.json-secrets = {
       description = "Decrypt secrets from JSON";
       wantedBy = ["multi-user.target"];
-      before =
-        lib.optionals config.services.gitea-container.enable [
-          "container@gitea.service"
-        ]
-        ++ lib.optionals config.services.miniflux-container.enable [
-          "miniflux-db-password.service"
-          "container@miniflux.service"
-        ]
-        ++ lib.optionals config.services.woodpecker-config.enable [
-          "woodpecker-secret.service"
-          "woodpecker-server.service"
-          "woodpecker-agent-docker-agent.service"
-        ]
-        ++ lib.optionals config.services.radicale-container.enable [
-          "container@radicale.service"
-        ]
-        ++ lib.optionals config.services.puregym-container.enable [
-          "container@puregym.service"
-        ]
-        ++ lib.optionals config.services.robocop-container.enable [
-          "container@robocop.service"
-        ]
-        ++ lib.optionals config.services.onatrain-container.enable [
-          "container@onatrain.service"
-        ]
-        ++ lib.optionals config.services.grafana-container.enable [
-          "container@grafana.service"
-        ]
-        ++ lib.optionals config.services.prometheus-container.enable [
-          "container@prometheus.service"
-        ]
-        ++ lib.optionals config.services.syncthing-container.enable [
-          "container@syncthing.service"
-        ];
+      before = consumers;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -84,6 +88,8 @@ in {
           "--secrets-dir"
           cfg.secretsDir
         ];
+        # Without --no-block this would wait for the consumers, which wait for this unit to start.
+        ExecStartPost = "${pkgs.systemd}/bin/systemctl --no-block try-restart ${lib.escapeShellArgs consumers}";
       };
     };
 

@@ -647,5 +647,41 @@ in
               server.succeed("chmod +x /var/lib/nixos-containers/gitea/gitea-stand-in")
               server.succeed(f"nixos-container run gitea -- env GITEA=/gitea-stand-in WOODPECKER_OAUTH_REDIRECT= {add_user}")
           server.succeed("rm /var/lib/nixos-containers/gitea/gitea-stand-in")
+
+      # A secret which is changed and deployed again must reach every service which uses it, even
+      # one which applies it elsewhere, as Miniflux's database password is applied to its role.
+      with subtest("restarting json-secrets applies changed secrets"):
+          age = "${pkgs.age}/bin/age"
+          server.succeed(
+              f"{age} --decrypt --identity /etc/age-key.txt /etc/secrets.json.age "
+              + f"| {jq} '.miniflux.db_password = \"rotated-password\"' "
+              + f"| {age} --recipient \"$(${pkgs.age}/bin/age-keygen -y /etc/age-key.txt)\" --output /etc/secrets.json.age.new"
+          )
+          server.succeed("mv /etc/secrets.json.age.new /etc/secrets.json.age")
+
+          def running_since() -> dict[str, int]:
+              # The services which json-secrets starts before are those which read the secrets.
+              consumers = [
+                  u for u in server.succeed("systemctl show --property=Before --value json-secrets").split()
+                  if u.endswith(".service")
+              ]
+              shown = server.succeed(
+                  "systemctl show --property=Id,ActiveState,ActiveEnterTimestampMonotonic " + " ".join(consumers)
+              )
+              units = [dict(line.split("=", 1) for line in block.splitlines()) for block in shown.strip().split("\n\n")]
+              return {u["Id"]: int(u["ActiveEnterTimestampMonotonic"]) for u in units if u["ActiveState"] == "active"}
+
+          before_restart = running_since()
+          assert before_restart, "no service which reads the secrets is running"
+          server.succeed("systemctl restart json-secrets")
+          # json-secrets queues the restarts without waiting for them.
+          server.wait_until_succeeds("test -z \"$(systemctl list-jobs --no-legend)\"", timeout=600)
+          after_restart = running_since()
+          stale = sorted(u for u, started in before_restart.items() if after_restart.get(u, 0) <= started)
+          assert not stale, f"services which read the secrets but haven't started again since they changed: {stale}"
+          server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
+          # Miniflux must still work when it next starts, as it does after each backup.
+          server.succeed("systemctl restart container@miniflux")
+          server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
     '';
   })
