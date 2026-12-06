@@ -410,6 +410,15 @@ in
               timeout=120,
           )
 
+      # A deploy which changes only the server restarts it alone, and the agent must carry on.
+      with subtest("the Woodpecker agent reconnects after the server restarts"):
+          restarted = int(server.succeed("date +%s"))
+          server.succeed("systemctl restart woodpecker-server")
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {restarted}",
+              timeout=120,
+          )
+
       # domain-expiry looks the dates up once a day, and also soon after boot, so that a fresh machine
       # doesn't go without them for a day. It can't reach the registries here, so it need only start.
       with subtest("domain-expiry looks up the dates soon after boot"):
