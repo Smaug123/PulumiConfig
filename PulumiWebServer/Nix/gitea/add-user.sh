@@ -17,7 +17,12 @@ $GITEA admin user create --admin \
 EXITCODE=$?
 if [ $EXITCODE -eq 1 ]; then
   if grep 'already exists' "$TMPFILE" 2>/dev/null 1>/dev/null; then
-    EXITCODE=0
+    # Creating the admin leaves the password of one which exists as it was, but it may have changed.
+    $GITEA admin user change-password \
+      --username "$GITEA_ADMIN_USERNAME" \
+      --password "$PASSWORD" \
+      --must-change-password=false
+    EXITCODE=$?
   fi
 fi
 cat "$TMPFILE"

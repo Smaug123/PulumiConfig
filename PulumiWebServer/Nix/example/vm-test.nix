@@ -654,7 +654,10 @@ in
           error_line = "echo 'Command error: CreateUser: user already exists [name: admin]' >&2"
           log_line = "echo '2026/12/06 09:41:30 modules/setting/webhook.go:38:loadWebhookFrom() [E] Deprecation: a log line longer than the error'"
           for first, second in [(error_line, log_line), (log_line, error_line)]:
-              stand_in = f"#!/bin/sh\n[ \"$1\" = migrate ] && exit 0\n{first}\n{second}\nexit 1\n"
+              stand_in = (
+                  "#!/bin/sh\n[ \"$1\" = migrate ] && exit 0\n[ \"$3\" = change-password ] && exit 0\n"
+                  + f"{first}\n{second}\nexit 1\n"
+              )
               # The container's root directory, which it sees as /.
               server.succeed(f"printf %s {shlex.quote(stand_in)} > /var/lib/nixos-containers/gitea/gitea-stand-in")
               server.succeed("chmod +x /var/lib/nixos-containers/gitea/gitea-stand-in")
