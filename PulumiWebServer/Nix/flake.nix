@@ -44,14 +44,6 @@
     in {
       imports = [./server.nix];
       _module.args = {
-        # The PureGym client (gitea.patrickstevens.co.uk/patrick/puregym-unofficial-dotnet) no
-        # longer builds against this nixpkgs, and PureGym's API has moved on from it anyway. Until
-        # it's rewritten, the service runs with a client which always fails: the server still
-        # answers, but every gym-data endpoint returns an error.
-        puregym-client = pkgs.writeShellScriptBin "PureGym.App" ''
-          echo "PureGym.App: no PureGym client is installed" >&2
-          exit 1
-        '';
         whisper-packages = whisper-packages.packages.${system};
         robocop = robocop.packages.${system}.default;
         robocop-dashboard = robocop-dashboard.packages.${system}.default;

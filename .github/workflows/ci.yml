@@ -75,9 +75,9 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
       - name: Type-check
-        run: nix develop .#ci --command mypy --strict dns-sync provision
+        run: nix develop .#ci --command mypy --strict dns-sync provision PulumiWebServer/Nix/puregym
       - name: Run the tests
-        run: nix develop .#ci --command pytest dns-sync provision
+        run: nix develop .#ci --command pytest dns-sync provision PulumiWebServer/Nix/puregym
 
   # Pushes what the VM test runs, so that later runs download the servers' own software, such as
   # robocop, rather than build it. Cachix leaves out what cache.nixos.org has, and the driver's

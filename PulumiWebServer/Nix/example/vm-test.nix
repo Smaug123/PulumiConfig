@@ -96,8 +96,6 @@ in
       # Metrics, and Grafana's sessions and preferences: its dashboards are in the configuration.
       "/preserve/prometheus"
       "/preserve/grafana"
-      # PureGym's sign-in token, which it fetches again.
-      "/run/puregym"
     ];
     backedUp = lib.concatMap (source: source.paths) (lib.attrValues s.backups.sources);
     writableMounts = lib.concatMap (container:
@@ -140,6 +138,9 @@ in
       imports = modules;
 
       virtualisation.memorySize = 6144;
+
+      services.puregym-container.authUrl = "http://${droplet.public.ipv4.gateway}:8080/connect/token";
+      services.puregym-container.apiUrl = "http://${droplet.public.ipv4.gateway}:8080/api";
       virtualisation.cores = 4;
       virtualisation.diskSize = 8192;
 
@@ -188,7 +189,12 @@ in
         enable = true;
         extraFlags = ["--no-auth"];
       };
-      networking.firewall.allowedTCPPorts = [8000];
+      # PureGym's API, which the PureGym server reaches as it would the internet.
+      systemd.services.puregym-stand-in = {
+        wantedBy = ["multi-user.target"];
+        serviceConfig.ExecStart = "${pkgs.python3}/bin/python ${./puregym-stand-in.py} ${lib.escapeShellArgs [testSecrets.puregym.email testSecrets.puregym.pin "8080"]}";
+      };
+      networking.firewall.allowedTCPPorts = [8000 8080];
       virtualisation.vlans = [1];
       networking.interfaces.eth1 = {
         ipv4.addresses = [
@@ -872,5 +878,16 @@ in
           server.succeed("rm -r /var/lib/nixos-containers/gitea/failing-curl")
           assert oauth_credentials() == credentials, f"a failed listing changed Woodpecker's OAuth credentials:\n{output}"
           assert exit_code != 0, f"gitea-add-user succeeded although it couldn't list the applications:\n{output}"
+
+      # The PureGym server signs in with the member's email address and PIN, and reports how many
+      # people are in each gym, as Prometheus asks for it. The stand-in for PureGym's API answers only
+      # to those credentials.
+      with subtest("the PureGym server reports a gym's attendance"):
+          client.wait_for_unit("puregym-stand-in.service")
+          reported = server.wait_until_succeeds(
+              "curl --fail --silent 'http://192.168.100.5:${toString s.puregym-container.port}/fullness-prometheus?gym_id=19'",
+              timeout=120,
+          )
+          assert reported == 'fullness{label="Stand In Gym"} 7\n', f"the PureGym server reported {reported!r}"
     '';
   })
