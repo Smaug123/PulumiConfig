@@ -13,6 +13,7 @@ import difflib
 import http.client
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -50,6 +51,9 @@ def parse_token(body: bytes, now: float) -> Token:
     value, expires_in = data.get("access_token"), _count(data.get("expires_in"))
     if not isinstance(value, str) or not value:
         raise ValueError("PureGym's token answer has no access token")
+    # It goes in a header, where a newline would end it early.
+    if not all(c.isascii() and c.isprintable() and not c.isspace() for c in value):
+        raise ValueError("PureGym's access token has characters which can't go in a header")
     if expires_in is None or expires_in <= 0:
         raise ValueError(f"PureGym's token answer has no lifetime: {data.get('expires_in')!r}")
     return Token(value=value, expires_at=now + expires_in)
@@ -183,24 +187,34 @@ class PureGym:
         try:
             result = parse(self._get(path))
         except UPSTREAM_ERRORS:
-            self._failed_at = now
+            # From when it failed, which may be well after the attempt began.
+            self._failed_at = self._clock()
             raise
         self._failed_at = None
         return result
 
+    # Each cache's age counts from when its answer arrived, so that a slow sign-in before a request
+    # can't bring the next request closer to it.
     def gyms(self) -> dict[int, str]:
-        now = self._clock()
-        if self._gyms is None or now - self._gyms[0] > GYMS_CACHE_SECONDS:
-            self._gyms = (now, self._fetch("/v2/gyms/", parse_gyms))
+        if self._gyms is None or self._clock() - self._gyms[0] > GYMS_CACHE_SECONDS:
+            gyms = self._fetch("/v2/gyms/", parse_gyms)
+            self._gyms = (self._clock(), gyms)
         return self._gyms[1]
 
     def attendance(self, gym_id: int) -> int:
-        now = self._clock()
         cached = self._attendance.get(gym_id)
-        if cached is None or now - cached[0] > ATTENDANCE_CACHE_SECONDS:
-            cached = (now, self._fetch(f"/v2/gymSessions/gym?gymId={gym_id}", parse_attendance))
+        if cached is None or self._clock() - cached[0] > ATTENDANCE_CACHE_SECONDS:
+            people = self._fetch(f"/v2/gymSessions/gym?gymId={gym_id}", parse_attendance)
+            cached = (self._clock(), people)
             self._attendance[gym_id] = cached
         return cached[1]
+
+    def redact(self, text: str) -> str:
+        """The text without the member's credentials or token, which an exception may quote."""
+        for secret in (self._token.value if self._token else "", self._pin, self._email):
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        return text
 
 
 def _gym_id(text: str) -> int | None:
@@ -262,14 +276,24 @@ def answer(puregym: PureGym, path: str, query: dict[str, list[str]]) -> tuple[in
     except Waiting as e:
         return 503, f"{e}\n"
     except UPSTREAM_ERRORS as e:
-        return 502, f"PureGym's API failed: {e}\n"
+        # Anyone can ask, and an exception's message can quote a request's headers, so the answer
+        # gives only the kind of failure, and the log the rest, without the credentials.
+        print(f"PureGym's API failed: {puregym.redact(repr(e))}", file=sys.stderr)
+        kind = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+        return 502, f"PureGym's API failed: {kind}\n"
+
+
+def serve(puregym: PureGym, raw_path: str) -> tuple[int, str]:
+    """The answer to a request for this path, query and all."""
+    url = urllib.parse.urlparse(raw_path)
+    # An empty gym_id is a mistake, not the same as asking for no gym.
+    return answer(puregym, url.path, urllib.parse.parse_qs(url.query, keep_blank_values=True))
 
 
 def handler(puregym: PureGym) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            url = urllib.parse.urlparse(self.path)
-            status, text = answer(puregym, url.path, urllib.parse.parse_qs(url.query))
+            status, text = serve(puregym, self.path)
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
