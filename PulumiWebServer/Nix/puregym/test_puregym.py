@@ -1,8 +1,10 @@
 """Property tests for reading PureGym's API and describing what to send it."""
 
+import contextlib
 import email.message
 import http.client
 import http.server
+import io
 import json
 import re
 import threading
@@ -26,6 +28,7 @@ from puregym import (
     parse_token,
     prometheus_text,
     respond,
+    serve,
     token_is_fresh,
     token_request,
 )
@@ -89,7 +92,11 @@ def test_parse_rejects_what_isn_t_json() -> None:
             parse(b"<html>Service Unavailable</html>")
 
 
-@given(st.text(min_size=1), st.integers(min_value=1), st.floats(min_value=0, max_value=1e12))
+# What can go in a header: printable ASCII, without spaces.
+header_safe = st.text(st.characters(min_codepoint=0x21, max_codepoint=0x7E), min_size=1)
+
+
+@given(header_safe, st.integers(min_value=1), st.floats(min_value=0, max_value=1e12))
 def test_parse_token_expires_when_the_answer_says(value: str, expires_in: int, now: float) -> None:
     token = parse_token(json.dumps({"access_token": value, "expires_in": expires_in, "token_type": "Bearer"}).encode(), now)
     assert token == Token(value=value, expires_at=now + expires_in)
@@ -98,7 +105,7 @@ def test_parse_token_expires_when_the_answer_says(value: str, expires_in: int, n
 @given(
     st.one_of(
         st.fixed_dictionaries({"access_token": st.just(""), "expires_in": st.integers(min_value=1)}),
-        st.fixed_dictionaries({"access_token": st.text(min_size=1), "expires_in": st.one_of(not_ints, st.integers(max_value=0))}),
+        st.fixed_dictionaries({"access_token": header_safe, "expires_in": st.one_of(not_ints, st.integers(max_value=0))}),
         st.fixed_dictionaries({"access_token": not_ints.filter(lambda v: not isinstance(v, str)), "expires_in": st.integers(min_value=1)}),
         st.fixed_dictionaries({"expires_in": st.integers(min_value=1)}),
     )
@@ -372,3 +379,73 @@ def test_the_token_never_follows_a_redirect() -> None:
     finally:
         for server in servers:
             server.shutdown()
+
+
+class Slow(Failing):
+    """Failing, but each request takes this long on the clock, whether or not it fails."""
+
+    def __init__(self, clock: Clock, failure: Exception | None, seconds: float) -> None:
+        super().__init__(clock, failure or ValueError("unused"))
+        self.failure, self.clock, self.seconds = failure, clock, seconds
+
+    def _send(self, request: urllib.request.Request) -> bytes:
+        self.clock.now += self.seconds
+        return super()._send(request)
+
+
+def test_the_minute_after_a_failure_counts_from_when_it_failed(clock: Clock) -> None:
+    api = Slow(clock, urllib.error.URLError("timed out"), 30)
+    assert answer(api, "/fullness-prometheus", {"gym_id": ["19"]})[0] == 502
+    asked = len(api.requests)
+    clock.now += 59
+    assert answer(api, "/fullness-prometheus", {"gym_id": ["19"]})[0] == 503
+    assert len(api.requests) == asked
+
+
+def test_a_slow_sign_in_doesn_t_shorten_the_wait_between_attendance_requests(clock: Clock) -> None:
+    api = Slow(clock, None, 20)
+    api.attendance(19)
+    asked_at = clock.now
+    clock.now = asked_at + 11
+    api.attendance(19)
+    assert sum("gymSessions" in r for r in api.requests) == 1
+
+
+@given(st.sampled_from(["Bearer token1", "12345678", "member@example.com"]), st.text(), st.text())
+def test_an_error_answer_never_repeats_a_credential(credential: str, before: str, after: str) -> None:
+    clock = Clock()
+    api = Slow(clock, None, 0)
+    # Signed in, so that the token which a failure might quote is one which the client holds.
+    assert answer(api, "/fullness", {})[0] == 200
+    api.failure = ValueError(before + credential + after)
+    clock.now += 31
+    logged = io.StringIO()
+    with contextlib.redirect_stderr(logged):
+        status, text = answer(api, "/fullness", {})
+    assert status == 502
+    for secret in ("token1", "12345678", "member@example.com"):
+        assert secret not in text
+        assert secret not in logged.getvalue()
+
+
+@given(st.text(min_size=1).filter(lambda t: any(not c.isprintable() or c.isspace() or not c.isascii() for c in t)))
+def test_parse_token_rejects_a_token_which_couldn_t_go_in_a_header(value: str) -> None:
+    with pytest.raises(ValueError):
+        parse_token(json.dumps({"access_token": value, "expires_in": 3600}).encode(), 0.0)
+
+
+@pytest.mark.parametrize("path", ["/fullness?gym_id=", "/fullness-prometheus?gym_id=", "/fullness-prometheus?gym_id=19&gym_id="])
+def test_an_empty_gym_id_in_a_request_is_a_bad_request(clock: Clock, path: str) -> None:
+    api = Recorded(clock, {19: "London Oval"}, {19: 5})
+    assert serve(api, path)[0] == 400
+    assert api.requests == []
+
+
+def test_serve_answers_requests_as_they_arrive(clock: Clock) -> None:
+    api = Recorded(clock, {19: "London Oval", 7: "Leeds"}, {19: 5, 7: 2})
+    assert serve(api, "/fullness") == (200, "5 people are in London Oval\n")
+    assert serve(api, "/fullness?gym_name=London%20Oval") == (200, "5 people are in London Oval\n")
+    assert serve(api, "/fullness-prometheus?gym_id=19&gym_id=7") == (
+        200,
+        'fullness{label="London Oval"} 5\nfullness{label="Leeds"} 2\n',
+    )
