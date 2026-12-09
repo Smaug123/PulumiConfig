@@ -18,16 +18,21 @@ Everything else comes from the configuration, or starts afresh: the website, cer
   - the running server's `/etc/secrets.json.age`, with the age key it's encrypted to (by default `~/.age/secrets-key.txt`);
   - the plaintext secrets JSON, kept somewhere other than the server, such as a password manager.
 - For a replacement or a disaster, a Cloudflare API token for `dns-sync` (see `dns-sync/dns_sync.py`).
+- A droplet size whose disk holds the restored data twice over: `restore-backup` unpacks the whole snapshot before copying it into place. `backup-restic stats ID` gives a snapshot's size. `provision.py create` makes an `s-1vcpu-2gb` droplet unless you pass `--size`.
 
 ## Why the steps are as they are
 
 - **Restore a snapshot by its ID.** `restore-backup` with no argument restores the newest snapshot from a host with this machine's hostname. A rehearsal has its own hostname, so it would find nothing.
 - **The new machine mustn't back up before it's restored.** Its backup would go into the real repository: from a rehearsal, as noise; from a new server, as a snapshot of empty data under the server's hostname. So its configuration doesn't start the backup timer.
 - **A new machine doesn't ask Let's Encrypt for real certificates until DNS points at it.** Before then every attempt fails, and repeated failures hit Let's Encrypt's rate limits. So its configuration uses staging certificates until it goes live.
-- **A rehearsal mustn't act on the world.** It has the real server's data and credentials. Its configuration therefore keeps these from starting:
+- **A new machine serves nothing publicly until it goes live.** Once restored, it holds the real data, perhaps with accounts or tokens which were revoked after the backup. So its firewall admits only SSH.
+- **A new machine's Gitea doesn't mirror until it goes live.** A push mirror could push a snapshot's older state over newer commits elsewhere. In a disaster, the mirror may hold the only copy of those commits.
+- **A rehearsal mustn't change anything elsewhere.** It has the real server's data and credentials, so its configuration also keeps these from starting:
   - Syncthing, which would sync with your real devices under the server's identity;
-  - Gitea's mirrors, which could push the snapshot's older state over newer commits elsewhere;
-  - Woodpecker's agent, which could run scheduled pipelines with the real secrets.
+  - Woodpecker's agent, which could run scheduled pipelines with the real secrets;
+  - any other service of yours which acts on an external account, such as the PureGym client.
+
+  Services which only read public data, such as Miniflux fetching its feeds, can run.
 - **Systemd masks don't fence anything here.** `systemctl mask --runtime` puts its mask in `/run/systemd/system`. NixOS installs units in `/etc/systemd/system`, which takes precedence. So the fences are in the configuration.
 - **The restore starts again only the units which were running before it.** A unit which never started, or which had failed, stays stopped, so check every unit afterwards.
 - **A restore which stopped partway is different.** If `restore-backup` fails after it has begun replacing data, running it again starts every unit it covers, including Syncthing. In a rehearsal, don't run it again: delete the droplet and start afresh.
@@ -39,6 +44,7 @@ In the commands below, replace the capitalised placeholders:
 - `OLD` is how you SSH to the running server as a user with sudo, by its address, such as `admin@203.0.113.7`;
 - `DOMAIN` is the server's domain, and `GITEA_HOST` is Gitea's, such as `gitea.example.com`;
 - `UNITS` are the units which the backup covers (step 4 lists them).
+- `OLD_DROPLET` is the old droplet's ID, from `doctl compute droplet list`.
 
 ## 1. Give the new droplet a configuration
 
@@ -75,19 +81,22 @@ in {
   services.public-dns.ipv4 = droplet.public.ipv4.address;
   services.public-dns.ipv6 = lib.mapNullable (a: a.address) droplet.public.ipv6;
 
-  # Until this server goes live (step 7b): no backups, and only staging certificates.
+  # Until this server goes live (step 7b): no backups, only staging certificates, only SSH
+  # from outside, and no mirroring.
   systemd.timers.backup-data.wantedBy = lib.mkForce [];
   services.nginx-config.staging = lib.mkForce true;
+  networking.firewall.allowedTCPPorts = lib.mkForce [22];
+  networking.firewall.allowedUDPPorts = lib.mkForce [];
+  containers.gitea.config.services.gitea.settings.mirror.ENABLED = false;
 }
 ```
 
-For a **rehearsal**, those last two lines stay for good. Add a hostname of its own, and the rehearsal's fences:
+For a **rehearsal**, those lines stay for good. Add a hostname of its own, and the rehearsal's other fences:
 
 ```nix
   networking.hostName = lib.mkForce "rehearsal";
   containers.syncthing.autoStart = lib.mkForce false;
   systemd.services.woodpecker-agent-docker-agent.wantedBy = lib.mkForce [];
-  containers.gitea.config.services.gitea.settings.mirror.ENABLED = false;
 ```
 
 For a **replacement** or a **disaster**, keep the server's hostname, so that once the new server takes backups, they continue the old one's.
@@ -145,12 +154,20 @@ nix eval --raw FLAKE#nixosConfigurations.default.config.services.backups.sources
   --apply 's: toString (builtins.concatMap (x: x.units) (builtins.attrValues s))'
 ```
 
-On the old server, stop them and the backup timer, so that nothing changes after the last backup. Then take that backup, which leaves stopped units stopped:
+On the old server, stop the backup timer, and wait for any backup already running to finish. A running backup would start the units again when it finishes.
 
 ```sh
 ssh OLD
-sudo systemctl stop backup-data.timer UNITS
+sudo systemctl stop backup-data.timer
+while systemctl is-active --quiet backup-data.service; do sleep 5; done
+```
+
+Then stop the units, so that nothing changes after the last backup, and take that backup. It leaves stopped units stopped. Check that every unit is still inactive:
+
+```sh
+sudo systemctl stop UNITS
 sudo systemctl start backup-data.service
+systemctl is-active UNITS
 ```
 
 Don't reboot or deploy to the old server from now on: either would start them again.
@@ -211,6 +228,8 @@ Remove `FLAKE/NEW/droplet.json` from the flake's index, or commit it to rehearse
 
 ## 7b. Replacement or disaster: go live
 
+In a disaster, check each of Gitea's push mirrors first. If a mirror has commits which the restored repository lacks, fetch them into it before going live; once mirroring resumes, it would overwrite them.
+
 Point DNS at the new machine. Run `dns-sync` without `--apply` first, to check its plan only changes the A and AAAA records:
 
 ```sh
@@ -218,7 +237,13 @@ CLOUDFLARE_API_TOKEN=... ./dns-sync/dns_sync.py FLAKE --configuration NEW
 CLOUDFLARE_API_TOKEN=... ./dns-sync/dns_sync.py FLAKE --configuration NEW --apply
 ```
 
-In `FLAKE`, rename the old server's `nixosConfigurations.default` to `nixosConfigurations.old`, which you'll need to go back. Make `NEW` the `default`, because `deploy.sh` and `dns-sync` use that. Then delete the two "until this server goes live" lines.
+`dns-sync` changes one record at a time. If it stops partway, run it again, and it carries on from where it stopped.
+
+In `FLAKE`, rename the old server's `nixosConfigurations.default` to `nixosConfigurations.old`, which you'll need to go back. Make `NEW` the `default`, because `deploy.sh` and `dns-sync` use that. Then delete the "until this server goes live" lines. `services.nginx-config.staging` defaults to true, so check that the configuration now orders real certificates. This should print Let's Encrypt's production URL, `https://acme-v02.api.letsencrypt.org/directory`:
+
+```sh
+nix eval --raw FLAKE#nixosConfigurations.default.config.security.acme.defaults.server
+```
 
 Your SSH client still has the old server's host key for `DOMAIN`. Replace it with the key you accepted in step 3: remove it, connect, and check that the fingerprint SSH offers is the one `ssh-keygen -l -F IP` prints:
 
@@ -248,9 +273,13 @@ If a certificate is still a staging one, order it again on the new machine:
 systemctl list-unit-files --no-legend 'acme-order-renew-*.service' | awk '{print $1}' | xargs systemctl start
 ```
 
-For a replacement, power off the old droplet now: `doctl compute droplet-action power-off OLD_DROPLET`. Keep it, powered off, for a week or so. Until you delete it, you can go back:
-1. Power off the new droplet.
-2. Power on the old one.
-3. Point DNS back: `CLOUDFLARE_API_TOKEN=... ./dns-sync/dns_sync.py FLAKE --configuration old --apply`.
+For a replacement, shut down the old server now: `ssh OLD sudo poweroff`. Check with `doctl compute droplet list` that its status becomes `off`. Keep it, switched off, for a week or so. Until you delete it, you can go back:
+1. Shut down the new server.
+2. Power on the old droplet: `doctl compute droplet-action power-on OLD_DROPLET`. It starts its services and backups at boot.
+3. In `FLAKE`, make `old` the `default` again, and `NEW` its own configuration.
+4. Point DNS back: `CLOUDFLARE_API_TOKEN=... ./dns-sync/dns_sync.py FLAKE --apply`.
+5. Replace the host key for `DOMAIN` with the old server's: `ssh-keygen -R DOMAIN`, then check the fingerprint which `ssh root@DOMAIN true` offers against `ssh-keygen -l -F` with the old server's IP.
+
+If you need to go back before the old server is shut down, whether DNS has moved entirely or only partly, skip steps 1 and 2. Instead stop the new server's units, and on the old server run `sudo systemctl start backup-data.timer UNITS`. If the flake's `default` is still the old server's, step 3 is done already.
 
 Anything written on the new server meanwhile would be lost. When you're satisfied, delete the old droplet, `nixosConfigurations.old`, and the old server's hardware and networking files.
