@@ -469,6 +469,20 @@ in
               timeout=180,
           )
 
+      # Miniflux keeps its data in the host's PostgreSQL. Whenever its container starts, Miniflux must
+      # reach the database first time: systemd would start it again after a failure, but each failure
+      # is noise which hides real ones. It must reach the database again after PostgreSQL restarts.
+      with subtest("Miniflux reaches its database first time whenever its container starts"):
+          miniflux_me = "curl --fail --silent http://admin:miniflux-placeholder@192.168.100.9:${toString s.miniflux-container.port}/v1/me"
+          for start in ["the server's boot", "a restart", "another restart"]:
+              if start != "the server's boot":
+                  server.succeed("systemctl restart container@miniflux")
+              server.wait_until_succeeds(miniflux_me, timeout=300)
+              restarts = server.succeed("systemctl -M miniflux show --property=NRestarts --value miniflux").strip()
+              assert restarts == "0", f"after {start}, systemd started Miniflux again {restarts} times"
+          server.succeed("systemctl restart postgresql")
+          server.wait_until_succeeds(miniflux_me, timeout=60)
+
       # Puts data into each backed-up service, backs it up, and then does what reinstalling the
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
