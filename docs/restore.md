@@ -139,11 +139,14 @@ Remove the directory even if the install fails.
 
 ## 3. Connect to the new machine
 
+`install` made the new system's host key, and recorded it in `FLAKE/NEW/known_hosts`, so connect with that file rather than trusting whatever key the droplet offers:
+
 ```sh
-ssh root@IP
+git -C FLAKE add NEW/known_hosts
+ssh -o UserKnownHostsFile=FLAKE/NEW/known_hosts -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes root@IP
 ```
 
-SSH asks you to trust a host key it hasn't seen. `FLAKE/NEW/known_hosts` holds the key of the Ubuntu system which `create` started from; installing NixOS replaced it, and nothing has recorded the new one. Accept it. You'll compare against it in step 7b.
+The `git add` stages the new key in place of Ubuntu's, which step 2 staged.
 
 ## 4. Replacement only: stop the old server, and take its last backup
 
@@ -245,12 +248,15 @@ In `FLAKE`, rename the old server's `nixosConfigurations.default` to `nixosConfi
 nix eval --raw FLAKE#nixosConfigurations.default.config.security.acme.defaults.server
 ```
 
-Your SSH client still has the old server's host key for `DOMAIN`. Replace it with the key you accepted in step 3: remove it, connect, and check that the fingerprint SSH offers is the one `ssh-keygen -l -F IP` prints:
+Your SSH client still has the old server's host key for `DOMAIN`. Replace it with the new system's, from `FLAKE/NEW/known_hosts`:
 
 ```sh
-ssh-keygen -R DOMAIN
-ssh root@DOMAIN true
+key=$(ssh-keygen -F IP -f FLAKE/NEW/known_hosts | grep -v '^#' | sed "s/^[^ ]*/DOMAIN/")
+[ -n "$key" ] && ssh-keygen -R DOMAIN && echo "$key" >> ~/.ssh/known_hosts
+ssh -o StrictHostKeyChecking=yes -o ControlPath=none root@DOMAIN true
 ```
+
+The second line does nothing unless the first found the key. The last connects afresh, rather than through any connection to the old server which is still open.
 
 Wait a minute after `dns-sync` for DNS to change, then deploy. The deploy starts the backup timer, and orders real certificates now that DNS points here:
 

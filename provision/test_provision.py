@@ -1,14 +1,16 @@
 """Property tests for parsing a DigitalOcean droplet's metadata into the description the Nix module reads."""
 
 import argparse
+import tempfile
 import ipaddress
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 
 from provision import (
     Droplet,
@@ -16,9 +18,16 @@ from provision import (
     droplet_mismatches,
     existing_droplet,
     extra_file_path,
+    ed25519_host_key,
+    known_hosts_line,
+    known_hosts_name,
+    open_directories,
+    pinned_ssh_options,
+    trust_host_key,
     parse_metadata,
     public_ipv4,
     secrets_ciphertext,
+    write_host_key,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -281,3 +290,141 @@ def test_secrets_which_are_not_json_are_rejected(tmp_path: Path) -> None:
     (tmp_path / "secrets.json").write_text("not json")
     with pytest.raises(ValueError):
         secrets_ciphertext(install_args(key, secrets=tmp_path / "secrets.json"))
+
+
+def test_the_ed25519_host_key_is_the_one_installed() -> None:
+    host_keys: list[dict[str, Any]] = [
+        {"bits": 4096, "path": "/etc/ssh/ssh_host_rsa_key", "type": "rsa"},
+        {"path": "/etc/ssh/ssh_host_ed25519_key", "type": "ed25519"},
+    ]
+    assert ed25519_host_key(host_keys) == "/etc/ssh/ssh_host_ed25519_key"
+
+
+def test_a_configuration_without_an_ed25519_host_key_is_refused() -> None:
+    with pytest.raises(ValueError, match="ed25519"):
+        ed25519_host_key([{"bits": 4096, "path": "/etc/ssh/ssh_host_rsa_key", "type": "rsa"}])
+
+
+def test_a_generated_host_key_is_private_and_matches_its_public_key(tmp_path: Path) -> None:
+    public = write_host_key(tmp_path, "/etc/ssh/ssh_host_ed25519_key")
+    private = tmp_path / "etc/ssh/ssh_host_ed25519_key"
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "etc/ssh/ssh_host_ed25519_key.pub").stat().st_mode & 0o777 == 0o644
+    derived = subprocess.run(["ssh-keygen", "-y", "-f", str(private)], capture_output=True, text=True, check=True).stdout
+    assert derived.split()[:2] == public.split()[:2]
+    assert public.startswith("ssh-ed25519 ")
+
+
+@pytest.fixture(scope="module")
+def host_public_key(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return write_host_key(tmp_path_factory.mktemp("host-key"), "/etc/ssh/ssh_host_ed25519_key")
+
+
+@pytest.fixture(scope="module")
+def other_public_key(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return write_host_key(tmp_path_factory.mktemp("other-key"), "/etc/ssh/ssh_host_ed25519_key")
+
+
+def effective(destination: str, *options: str) -> str:
+    """What SSH would use for destination, given no configuration file but these options."""
+    return subprocess.run(["ssh", "-F", "/dev/null", *options, "-G", destination], capture_output=True, text=True, check=True).stdout
+
+
+def found(known_hosts: str, name: str) -> list[str]:
+    """The keys, as `type base64`, which ssh-keygen finds for name in known_hosts."""
+    result = subprocess.run(["ssh-keygen", "-F", name, "-f", "/dev/stdin"], input=known_hosts, capture_output=True, text=True)
+    return [" ".join(line.split()[1:3]) for line in result.stdout.splitlines() if line and not line.startswith("#")]
+
+
+users = st.one_of(st.none(), st.from_regex(r"[a-z_][a-z0-9_-]{0,15}", fullmatch=True))
+ports = st.one_of(st.just(22), st.integers(min_value=1, max_value=65535))
+aliases = st.one_of(st.none(), st.from_regex(r"[a-z][a-z0-9-]{0,20}", fullmatch=True))
+
+
+# Each example runs ssh and ssh-keygen, whose time varies.
+@settings(deadline=None, max_examples=50)
+@given(st.ip_addresses(), users, ports, aliases)
+def test_ssh_finds_the_key_under_the_name_it_looks_up(
+    host_public_key: str, address: Any, user: str | None, port: int, alias: str | None
+) -> None:
+    destination = str(address) if user is None else f"{user}@{address}"
+    options = ["-o", f"Port={port}"] + ([] if alias is None else ["-o", f"HostKeyAlias={alias}"])
+    name = known_hosts_name(effective(destination, *options))
+    expected = alias or (str(address) if port == 22 else f"[{address}]:{port}")
+    assert found(known_hosts_line(name, host_public_key) + "\n", expected) == [" ".join(host_public_key.split()[:2])]
+
+
+def test_the_name_comes_from_an_aliased_hosts_real_address(host_public_key: str, tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    config.write_text("Host new-droplet\n  HostName 203.0.113.7\n")
+    output = subprocess.run(["ssh", "-F", str(config), "-G", "root@new-droplet"], capture_output=True, text=True, check=True).stdout
+    assert known_hosts_name(output) == "203.0.113.7"
+
+
+def test_pinned_options_ignore_global_known_hosts_and_shared_connections(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    config.write_text(
+        "Host *\n  ControlMaster auto\n  ControlPath ~/.ssh/%C\n  GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n"
+        + "  StrictHostKeyChecking no\n  KnownHostsCommand /bin/echo\n  VerifyHostKeyDNS yes\n"
+    )
+    pinned = pinned_ssh_options(tmp_path / "known_hosts")
+    output = subprocess.run(["ssh", "-F", str(config), *pinned, "-G", "root@203.0.113.7"], capture_output=True, text=True, check=True).stdout
+    settings_ = dict(line.split(" ", 1) for line in output.splitlines() if " " in line)
+    assert settings_["controlmaster"] == "false"
+    # ssh -G leaves out a ControlPath of none.
+    assert settings_.get("controlpath", "none") == "none"
+    assert settings_["globalknownhostsfile"] == "/dev/null"
+    assert settings_["stricthostkeychecking"] in ("true", "yes")
+    assert settings_["userknownhostsfile"] == str(tmp_path / "known_hosts")
+    # ssh -G leaves out a KnownHostsCommand of none.
+    assert settings_.get("knownhostscommand", "none") == "none"
+    assert settings_["verifyhostkeydns"] in ("false", "no")
+
+
+def test_recording_options_accept_only_a_new_key_into_that_file(tmp_path: Path) -> None:
+    pinned = pinned_ssh_options(tmp_path / "known_hosts", accept_new=True)
+    output = subprocess.run(["ssh", "-F", "/dev/null", *pinned, "-G", "root@203.0.113.7"], capture_output=True, text=True, check=True).stdout
+    settings_ = dict(line.split(" ", 1) for line in output.splitlines() if " " in line)
+    assert settings_["stricthostkeychecking"] == "accept-new"
+    assert settings_["globalknownhostsfile"] == "/dev/null"
+    assert settings_["controlmaster"] == "false"
+
+
+@settings(deadline=None, max_examples=30)
+@given(st.lists(st.ip_addresses(), min_size=1, max_size=4, unique=True), st.booleans())
+def test_trusting_a_key_keeps_other_hosts_and_replaces_or_adds_to_this_ones(
+    host_public_key: str, other_public_key: str, addresses: list[Any], replace: bool
+) -> None:
+    target, *others = (str(a) for a in addresses)
+    with tempfile.TemporaryDirectory() as directory:
+        known_hosts = Path(directory) / "known_hosts"
+        known_hosts.write_text("".join(known_hosts_line(name, other_public_key) + "\n" for name in [target, *others]))
+        trust_host_key(known_hosts, target, host_public_key, replace=replace)
+        text = known_hosts.read_text()
+        assert sorted(os.listdir(directory)) == ["known_hosts"]
+    new, old = (" ".join(k.split()[:2]) for k in (host_public_key, other_public_key))
+    assert sorted(found(text, target)) == sorted([new] if replace else [new, old])
+    for name in others:
+        assert found(text, name) == [old]
+
+
+def test_staged_directories_get_their_modes_on_nixos_whatever_the_umask(tmp_path: Path) -> None:
+    previous = os.umask(0o077)
+    try:
+        write_host_key(tmp_path, "/etc/ssh/ssh_host_ed25519_key")
+        (tmp_path / "etc/secrets.json.age").write_bytes(b"x")
+        os.chmod(tmp_path / "etc/secrets.json.age", 0o600)
+    finally:
+        os.umask(previous)
+    open_directories(tmp_path)
+    for directory in [tmp_path, tmp_path / "etc", tmp_path / "etc/ssh"]:
+        assert directory.stat().st_mode & 0o777 == 0o755, directory
+    assert (tmp_path / "etc/ssh/ssh_host_ed25519_key").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "etc/secrets.json.age").stat().st_mode & 0o777 == 0o600
+
+
+def test_files_staged_in_any_other_directory_are_refused(tmp_path: Path) -> None:
+    (tmp_path / "var/lib/private").mkdir(parents=True)
+    (tmp_path / "var/lib/private/age-key.txt").write_bytes(b"x")
+    with pytest.raises(ValueError, match="var/lib/private"):
+        open_directories(tmp_path)
