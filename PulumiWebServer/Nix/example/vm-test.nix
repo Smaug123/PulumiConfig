@@ -531,6 +531,43 @@ in
           )
           assert "pipeline-ran-in-rootless-docker" in output, output
 
+      # If Docker fails to start, the agent must still start once Docker has been put right, rather
+      # than its start being dropped as Docker's dependant. Docker itself starts again and again
+      # until it succeeds, so the test waits for one failure, rather than for it to stay failed.
+      with subtest("Woodpecker's agent starts once its Docker recovers from a failed start"):
+          home = server.succeed(f"getent passwd {user} | cut -d: -f6").strip()
+          data_root = f"{home}/.local/share/docker"
+          server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
+          server.succeed(f"mv {data_root} {data_root}.aside && touch {data_root}")
+          cursor = server.succeed(
+              "journalctl --unit=woodpecker-docker --lines=0 --show-cursor --quiet | sed -n 's/^-- cursor: //p'"
+          ).strip()
+          server.execute("systemctl start woodpecker-agent-docker-agent")
+          server.wait_until_succeeds(
+              f"journalctl --unit=woodpecker-docker --after-cursor={shlex.quote(cursor)} | grep -q 'Failed with result'",
+              timeout=120,
+          )
+          server.succeed(f"rm {data_root} && mv {data_root}.aside {data_root}")
+          recovered = int(server.succeed("date +%s"))
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {recovered}",
+              timeout=180,
+          )
+          server.require_unit_state(agent, "active")
+
+      # The daemon's range of subordinate IDs is its own: if anything else claims part of it, the
+      # daemon refuses to start, rather than share host IDs with it.
+      with subtest("Woodpecker's Docker refuses a subordinate ID range it would share"):
+          server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
+          for file in ["/etc/subuid", "/etc/subgid"]:
+              [own] = [line for line in server.succeed(f"cat {file}").splitlines() if line.startswith(f"{user}:")]
+              _, start, count = own.split(":")
+              server.succeed(f"cp {file} /tmp/saved && echo intruder:{int(start) + int(count) - 1}:10 >> {file}")
+              server.fail("systemctl start woodpecker-docker")
+              server.succeed(f"cp /tmp/saved {file}")
+          server.succeed("systemctl reset-failed woodpecker-docker")
+          server.succeed("systemctl start woodpecker-docker woodpecker-agent-docker-agent")
+
       # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
       # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
       # Woodpecker must start once gitea-add-user has made them. Here gitea-add-user finds no
