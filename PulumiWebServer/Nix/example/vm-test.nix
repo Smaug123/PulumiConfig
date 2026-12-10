@@ -411,7 +411,9 @@ in
       # The agent can only run pipelines once it has connected to the server, which records when it
       # last heard from each agent.
       with subtest("the Woodpecker agent connects to the server"):
-          agents_query = "${pkgs.sqlite}/bin/sqlite3 /var/lib/private/woodpecker-server/woodpecker.sqlite"
+          # The server writes to its database as it runs, so sqlite3 waits for its lock rather than
+          # failing at once.
+          agents_query = "${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' /var/lib/private/woodpecker-server/woodpecker.sqlite"
           # Fails at once, rather than by timing out, if the server keeps agents some other way.
           server.succeed(f"{agents_query} 'SELECT last_contact FROM agents LIMIT 0'")
           server.wait_until_succeeds(
@@ -487,7 +489,9 @@ in
       # server would: deletes the data and starts the services afresh, so that they make new, empty
       # data of their own. Restoring must replace that with what was backed up.
       with subtest("a restore brings back what was backed up"):
-          sqlite = "${pkgs.sqlite}/bin/sqlite3"
+          # Woodpecker's server writes to its database as it runs, so sqlite3 waits for its lock
+          # rather than failing at once.
+          sqlite = "${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000'"
           gitea_data = "/preserve/gitea/data"
           gitea_api = "http://192.168.100.3:${toString s.gitea-container.port}/api/v1"
           miniflux_api = "http://admin:miniflux-placeholder@192.168.100.9:${toString s.miniflux-container.port}/v1"
