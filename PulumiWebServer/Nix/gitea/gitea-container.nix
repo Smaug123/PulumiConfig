@@ -7,7 +7,7 @@
 }: let
   cfg = config.services.gitea-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.3";
   # Data directory for Gitea
   dataDir = "/preserve/gitea/data";

@@ -7,6 +7,7 @@
 }:
 pkgs.testers.runNixOSTest ({nodes, ...}: let
   cfg = nodes.server.services.prometheus-container;
+  hostAddress = nodes.server.services.container-host-address.address;
 in {
   name = "prometheus-alone";
 
@@ -30,8 +31,8 @@ in {
     import shlex
 
     exporters = {
-        "prometheus-node-exporter.service": "http://192.168.100.1:${toString cfg.node-exporter-port}/metrics",
-        "prometheus-nginx-exporter.service": "http://192.168.100.1:9113/metrics",
+        "prometheus-node-exporter.service": "http://${hostAddress}:${toString cfg.node-exporter-port}/metrics",
+        "prometheus-nginx-exporter.service": "http://${hostAddress}:9113/metrics",
     }
     server.wait_for_unit("multi-user.target")
     for exporter, url in exporters.items():

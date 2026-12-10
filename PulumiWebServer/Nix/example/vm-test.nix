@@ -533,7 +533,7 @@ in
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
 
-          node_exporter = "http://192.168.100.1:${toString s.prometheus-container.node-exporter-port}/metrics"
+          node_exporter = "http://${s.container-host-address.address}:${toString s.prometheus-container.node-exporter-port}/metrics"
           prometheus_api = "http://${s.prometheus-container.containerAddress}:${toString s.prometheus-container.port}/api/v1/query"
           jq = "${pkgs.jq}/bin/jq"
 
