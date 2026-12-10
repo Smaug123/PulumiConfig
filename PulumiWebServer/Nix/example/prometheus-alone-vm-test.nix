@@ -24,6 +24,13 @@ in {
     # start; the test starts it only once it has checked them.
     containers.prometheus.autoStart = lib.mkForce false;
     virtualisation.memorySize = 2048;
+    # The container's user namespace ID-maps the store, which the store shared from the machine
+    # running the test can't be; a store image can.
+    virtualisation.useNixStoreImage = true;
+    virtualisation.writableStore = false;
+    # A store image comes without the Nix database, which the containers module bind-mounts into
+    # each container, and which a server always has.
+    systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -"];
     system.stateVersion = "23.05";
   };
 

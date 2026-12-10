@@ -145,6 +145,13 @@ in
       services.puregym-container.apiUrl = "http://${droplet.public.ipv4.gateway}:8080/api";
       virtualisation.cores = 4;
       virtualisation.diskSize = 8192;
+      # The containers' user namespaces ID-map the store, which the store shared from the machine
+      # running the test can't be; a store image, as a server's store on its own disk, can.
+      virtualisation.useNixStoreImage = true;
+      virtualisation.writableStore = false;
+      # A store image comes without the Nix database, which the containers module bind-mounts into
+      # each container, and which a server always has.
+      systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -"];
 
       # One NIC, on the test network, with the droplet's public MAC, standing in for its public
       # interface. It's attached with QEMU's own flags rather than through virtualisation.vlans or
