@@ -1,10 +1,6 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    home-manager = {
-      url = "github:nix-community/home-manager";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     robocop = {
       url = "github:Smaug123/robocop";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -26,7 +22,6 @@
   outputs = {
     self,
     nixpkgs,
-    home-manager,
     robocop,
     robocop-dashboard,
     onatrain,
@@ -97,6 +92,5 @@
       .system
       .build
       .toplevel;
-    nix.registry.nixpkgs.flake = nixpkgs;
   };
 }
