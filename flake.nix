@@ -24,9 +24,9 @@
               [
                 pkgs.doctl
                 pkgs.nixos-anywhere
-                pkgs.apacheHttpd
                 pkgs.age
                 pkgs.nixos-rebuild
+                # GNU sed, so that sed behaves as on Linux rather than as macOS's BSD sed does.
                 pkgs.gnused
                 pkgs.claude-code
                 pkgs.codex
