@@ -85,12 +85,6 @@ in {
           hostPath = "/run/secrets/robocop_status_auth_token";
           isReadOnly = true;
         };
-        # Bind-mount the robocop package from the host's nix store
-        robocop-package = {
-          hostPath = "${robocop}";
-          mountPoint = "${robocop}";
-          isReadOnly = true;
-        };
       };
 
       config = {
