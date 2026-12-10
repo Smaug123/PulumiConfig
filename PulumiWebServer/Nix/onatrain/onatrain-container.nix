@@ -8,7 +8,7 @@
 }: let
   cfg = config.services.onatrain-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.10";
 in {
   options.services.onatrain-container = {

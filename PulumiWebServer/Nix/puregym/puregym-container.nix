@@ -7,7 +7,7 @@
 }: let
   cfg = config.services.puregym-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.5";
 in {
   options.services.puregym-container = {

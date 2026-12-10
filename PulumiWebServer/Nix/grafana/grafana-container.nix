@@ -6,7 +6,7 @@
 }: let
   cfg = config.services.grafana-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.7";
   # Data directory for Grafana
   dataDir = "/preserve/grafana";

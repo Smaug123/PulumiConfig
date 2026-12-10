@@ -9,7 +9,7 @@
 }: let
   cfg = config.services.robocop-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.4";
 in {
   options.services.robocop-container = {
