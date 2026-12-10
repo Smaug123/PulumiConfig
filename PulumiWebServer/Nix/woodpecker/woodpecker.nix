@@ -10,6 +10,12 @@
   oauthIdFile = "/preserve/gitea/data/woodpecker-oauth-id";
   oauthSecretFile = "/preserve/gitea/data/woodpecker-oauth-secret";
   agentSecretFile = "${config.services.json-secrets.secretsDir}/woodpecker_agent_secret";
+  # The agent runs pipelines on a Docker of its own which runs as this user, rootless, so that what a
+  # pipeline does, even escaping its container, it does as this user rather than as root. The agent
+  # runs as the same user, so that it reaches the daemon's socket and no other Docker.
+  dockerUser = "woodpecker-agent";
+  dockerRuntimeDir = "/run/woodpecker-docker";
+  dockerHost = "unix://${dockerRuntimeDir}/docker.sock";
 in {
   options.services.woodpecker-config = {
     enable = lib.mkEnableOption "Woodpecker CI server";
@@ -119,17 +125,70 @@ in {
       agents = {
         docker-agent = {
           enable = true;
-          extraGroups = ["docker"];
           environment = {
             WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
             WOODPECKER_BACKEND = "docker";
             WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
+            DOCKER_HOST = dockerHost;
           };
         };
       };
     };
 
-    systemd.services.woodpecker-agent-docker-agent.serviceConfig.LoadCredential = ["agent_secret:${agentSecretFile}"];
+    systemd.services.woodpecker-agent-docker-agent = {
+      requires = ["woodpecker-docker.service"];
+      after = ["woodpecker-docker.service"];
+      serviceConfig = {
+        LoadCredential = ["agent_secret:${agentSecretFile}"];
+        DynamicUser = lib.mkForce false;
+        User = dockerUser;
+        Group = dockerUser;
+      };
+    };
+
+    users.users.${dockerUser} = {
+      isSystemUser = true;
+      group = dockerUser;
+      # Where the daemon keeps its images and containers, under .local/share/docker.
+      home = "/var/lib/woodpecker-docker";
+      # Rootless Docker maps its containers' users to these, which NixOS allocates apart from the
+      # host's users, every other user's ranges, and the containers' own ranges, which systemd-nspawn
+      # picks from 524288 upwards.
+      autoSubUidGidRange = true;
+    };
+    users.groups.${dockerUser} = {};
+
+    # nixpkgs' rootless Docker runs as a login session's user service; this runs the same daemon as
+    # a system service, for a system user.
+    systemd.services.woodpecker-docker = {
+      description = "Rootless Docker for Woodpecker's agent";
+      wantedBy = ["multi-user.target"];
+      # newuidmap and newgidmap, which rootlesskit uses to map the subordinate UIDs and GIDs.
+      path = ["/run/wrappers"];
+      environment = {
+        XDG_RUNTIME_DIR = dockerRuntimeDir;
+        HOME = "/var/lib/woodpecker-docker";
+      };
+      serviceConfig = {
+        User = dockerUser;
+        Group = dockerUser;
+        Type = "notify";
+        NotifyAccess = "all";
+        ExecStart = "${pkgs.docker}/bin/dockerd-rootless";
+        ExecReload = "${pkgs.procps}/bin/kill -s HUP $MAINPID";
+        Restart = "always";
+        RestartSec = 2;
+        # The daemon manages its containers' cgroups beneath its own.
+        Delegate = true;
+        KillMode = "mixed";
+        LimitNOFILE = "infinity";
+        LimitNPROC = "infinity";
+        RuntimeDirectory = "woodpecker-docker";
+        RuntimeDirectoryMode = "0700";
+        StateDirectory = "woodpecker-docker";
+        StateDirectoryMode = "0700";
+      };
+    };
 
     services.nginx.virtualHosts."${cfg.subdomain}.${cfg.domain}" = {
       forceSSL = true;
