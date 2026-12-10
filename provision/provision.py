@@ -268,12 +268,13 @@ def known_hosts_line(name: str, public_key: str) -> str:
     return f"{name} {key_type} {key}"
 
 
-def pinned_ssh_options(known_hosts: Path) -> list[str]:
+def pinned_ssh_options(known_hosts: Path, accept_new: bool = False) -> list[str]:
     """Options which make SSH trust only the keys in known_hosts, and connect afresh, so that each
-    connection checks the host's key."""
+    connection checks the host's key; or, if accept_new, also record a host's key there on first use."""
     return [
-        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+        "-o", f"StrictHostKeyChecking={'accept-new' if accept_new else 'yes'}", "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
+        "-o", "ControlMaster=no", "-o", "ControlPath=none",
     ]
 
 
@@ -349,7 +350,7 @@ def create(args: argparse.Namespace) -> int:
     # `install` to check, rather than in ~/.ssh/known_hosts: installing NixOS replaces it.
     known_hosts = args.output.with_name("known_hosts")
     known_hosts.parent.mkdir(parents=True, exist_ok=True)
-    ssh_options = ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}"]
+    ssh_options = pinned_ssh_options(known_hosts, accept_new=True)
     try:
         wait_for_ssh(host, ssh_options)
         print(f"Recorded the droplet's host key in {known_hosts}")
@@ -413,21 +414,36 @@ def write_host_key(extra: Path, path: str) -> str:
     return public.read_text().strip()
 
 
+# The directories in which install may put files, with their modes on NixOS. nixos-anywhere copies
+# the --extra-files tree's directory modes onto the new system, so each must be set, whatever the
+# umask made it; and a directory whose mode isn't known here could be widened or narrowed.
+STAGED_DIRECTORIES = {Path("."): 0o755, Path("etc"): 0o755, Path("etc/ssh"): 0o755}
+
+
 def open_directories(extra: Path) -> None:
-    """Makes every directory in the --extra-files tree, which nixos-anywhere copies with their modes
-    onto the new system's root, readable by everyone, whatever the umask made them."""
-    for directory in [extra, *(p for p in extra.rglob("*") if p.is_dir())]:
-        os.chmod(directory, 0o755)
+    """Gives every directory in the --extra-files tree its mode on NixOS, and refuses any other."""
+    directories = [p.relative_to(extra) for p in extra.rglob("*") if p.is_dir()]
+    unknown = [str(d) for d in directories if d not in STAGED_DIRECTORIES]
+    if unknown:
+        raise ValueError(f"install puts files only in /etc and /etc/ssh, not in {', '.join('/' + d for d in unknown)}")
+    for directory in [Path("."), *directories]:
+        os.chmod(extra / directory, STAGED_DIRECTORIES[directory])
 
 
 def trust_host_key(known_hosts: Path, name: str, public_key: str, replace: bool) -> None:
     """Adds public_key to known_hosts for the host SSH looks up as name, first removing the keys it
-    had for that host if replace, and leaving every other host's alone."""
-    if replace and known_hosts.exists():
-        run(["ssh-keygen", "-R", name, "-f", str(known_hosts)])
-        known_hosts.with_name(known_hosts.name + ".old").unlink(missing_ok=True)
-    with known_hosts.open("a") as f:
-        f.write(known_hosts_line(name, public_key) + "\n")
+    had for that host if replace, and leaving every other host's alone. (ssh-keygen -R removes a
+    whole line, so a line naming other hosts too would lose them; create and install write none.)
+    The new file replaces the old in one rename, so an interruption leaves one or the other."""
+    with tempfile.TemporaryDirectory(dir=known_hosts.parent) as directory:
+        staged = Path(directory) / known_hosts.name
+        if known_hosts.exists():
+            shutil.copyfile(known_hosts, staged)
+            if replace:
+                run(["ssh-keygen", "-R", name, "-f", str(staged)])
+        with staged.open("a") as f:
+            f.write(known_hosts_line(name, public_key) + "\n")
+        os.replace(staged, known_hosts)
 
 
 def realise(build_host: str, drv: str) -> str:

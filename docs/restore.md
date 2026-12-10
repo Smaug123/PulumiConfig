@@ -251,10 +251,12 @@ nix eval --raw FLAKE#nixosConfigurations.default.config.security.acme.defaults.s
 Your SSH client still has the old server's host key for `DOMAIN`. Replace it with the new system's, from `FLAKE/NEW/known_hosts`:
 
 ```sh
-ssh-keygen -R DOMAIN
-ssh-keygen -F IP -f FLAKE/NEW/known_hosts | grep -v '^#' | sed "s/^[^ ]*/DOMAIN/" >> ~/.ssh/known_hosts
-ssh root@DOMAIN true
+key=$(ssh-keygen -F IP -f FLAKE/NEW/known_hosts | grep -v '^#' | sed "s/^[^ ]*/DOMAIN/")
+[ -n "$key" ] && ssh-keygen -R DOMAIN && echo "$key" >> ~/.ssh/known_hosts
+ssh -o StrictHostKeyChecking=yes -o ControlPath=none root@DOMAIN true
 ```
+
+The second line does nothing unless the first found the key. The last connects afresh, rather than through any connection to the old server which is still open.
 
 Wait a minute after `dns-sync` for DNS to change, then deploy. The deploy starts the backup timer, and orders real certificates now that DNS points here:
 
