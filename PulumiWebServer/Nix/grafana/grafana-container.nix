@@ -126,6 +126,9 @@ in {
             users = {
               allow_sign_up = false;
             };
+            # Only to the console, which the journal keeps, within its cap. Grafana's own log files
+            # have no cap but their age: a crash loop filled them at about 200 MB every five hours.
+            log.mode = "console";
           };
           provision = {
             enable = true;
