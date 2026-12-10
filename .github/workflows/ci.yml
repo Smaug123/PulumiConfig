@@ -66,6 +66,8 @@ jobs:
           skipPush: true
       - name: Run the example server in a VM
         run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.example-vm
+      - name: Run a server with only Prometheus in a VM
+        run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.prometheus-alone-vm
 
   python:
     name: Test the Python tools
