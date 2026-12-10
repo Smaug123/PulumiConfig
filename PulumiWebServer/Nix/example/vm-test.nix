@@ -240,6 +240,18 @@ in
           for c in containers:
               server.wait_for_unit(f"container@{c}.service")
 
+      # Each container has a range of host UIDs of its own, so that none of its users, root
+      # included, is a user on the host. Its files on disk keep the host's ownership, which an
+      # ID-mapped mount translates, rather than being changed to that range.
+      with subtest("no container's users are the host's"):
+          for c in containers:
+              leader = server.succeed(f"machinectl show {c} --property=Leader --value").strip()
+              inside, outside, length = server.succeed(f"cat /proc/{leader}/uid_map").split()[:3]
+              assert inside == "0" and outside != "0", f"{c}'s root is host UID {outside}"
+              assert int(length) <= 65536, f"{c} has {length} UIDs, more than its own range"
+              owner = server.succeed(f"stat --format=%u /var/lib/nixos-containers/{c}/etc").strip()
+              assert owner == "0", f"{c}'s files were given to host UID {owner}"
+
       # systemd can't start a unit whose file it can't use, and refuses a whole systemctl command
       # which names one, so no unit on the host or in any container may have such a file.
       with subtest("every unit's file is one systemd can use"):
