@@ -63,6 +63,13 @@
       modules = [self.nixosModules.default ./example/configuration.nix];
     };
 
+    # A server whose only service is Prometheus, so that nothing else puts the containers' host
+    # address on the host before its exporters start.
+    checks.x86_64-linux.prometheus-alone-vm = import ./example/prometheus-alone-vm-test.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      modules = [self.nixosModules.default];
+    };
+
     # A server which backs up files but has no PostgreSQL, which the example doesn't cover. CI
     # evaluates it rather than building it.
     checks.x86_64-linux.backups-without-postgres =
