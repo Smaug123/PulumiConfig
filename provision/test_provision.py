@@ -363,7 +363,10 @@ def test_the_name_comes_from_an_aliased_hosts_real_address(host_public_key: str,
 
 def test_pinned_options_ignore_global_known_hosts_and_shared_connections(tmp_path: Path) -> None:
     config = tmp_path / "config"
-    config.write_text("Host *\n  ControlMaster auto\n  ControlPath ~/.ssh/%C\n  GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n  StrictHostKeyChecking no\n")
+    config.write_text(
+        "Host *\n  ControlMaster auto\n  ControlPath ~/.ssh/%C\n  GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n"
+        + "  StrictHostKeyChecking no\n  KnownHostsCommand /bin/echo\n  VerifyHostKeyDNS yes\n"
+    )
     pinned = pinned_ssh_options(tmp_path / "known_hosts")
     output = subprocess.run(["ssh", "-F", str(config), *pinned, "-G", "root@203.0.113.7"], capture_output=True, text=True, check=True).stdout
     settings_ = dict(line.split(" ", 1) for line in output.splitlines() if " " in line)
@@ -373,6 +376,18 @@ def test_pinned_options_ignore_global_known_hosts_and_shared_connections(tmp_pat
     assert settings_["globalknownhostsfile"] == "/dev/null"
     assert settings_["stricthostkeychecking"] in ("true", "yes")
     assert settings_["userknownhostsfile"] == str(tmp_path / "known_hosts")
+    # ssh -G leaves out a KnownHostsCommand of none.
+    assert settings_.get("knownhostscommand", "none") == "none"
+    assert settings_["verifyhostkeydns"] in ("false", "no")
+
+
+def test_recording_options_accept_only_a_new_key_into_that_file(tmp_path: Path) -> None:
+    pinned = pinned_ssh_options(tmp_path / "known_hosts", accept_new=True)
+    output = subprocess.run(["ssh", "-F", "/dev/null", *pinned, "-G", "root@203.0.113.7"], capture_output=True, text=True, check=True).stdout
+    settings_ = dict(line.split(" ", 1) for line in output.splitlines() if " " in line)
+    assert settings_["stricthostkeychecking"] == "accept-new"
+    assert settings_["globalknownhostsfile"] == "/dev/null"
+    assert settings_["controlmaster"] == "false"
 
 
 @settings(deadline=None, max_examples=30)
@@ -393,17 +408,23 @@ def test_trusting_a_key_keeps_other_hosts_and_replaces_or_adds_to_this_ones(
         assert found(text, name) == [old]
 
 
-def test_staged_directories_are_open_whatever_the_umask(tmp_path: Path) -> None:
+def test_staged_directories_get_their_modes_on_nixos_whatever_the_umask(tmp_path: Path) -> None:
     previous = os.umask(0o077)
     try:
         write_host_key(tmp_path, "/etc/ssh/ssh_host_ed25519_key")
-        (tmp_path / "var/lib/secrets").mkdir(parents=True)
-        (tmp_path / "var/lib/secrets/secrets.json.age").write_bytes(b"x")
-        os.chmod(tmp_path / "var/lib/secrets/secrets.json.age", 0o600)
+        (tmp_path / "etc/secrets.json.age").write_bytes(b"x")
+        os.chmod(tmp_path / "etc/secrets.json.age", 0o600)
     finally:
         os.umask(previous)
     open_directories(tmp_path)
-    for directory in [tmp_path, *(p for p in tmp_path.rglob("*") if p.is_dir())]:
+    for directory in [tmp_path, tmp_path / "etc", tmp_path / "etc/ssh"]:
         assert directory.stat().st_mode & 0o777 == 0o755, directory
     assert (tmp_path / "etc/ssh/ssh_host_ed25519_key").stat().st_mode & 0o777 == 0o600
-    assert (tmp_path / "var/lib/secrets/secrets.json.age").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "etc/secrets.json.age").stat().st_mode & 0o777 == 0o600
+
+
+def test_files_staged_in_any_other_directory_are_refused(tmp_path: Path) -> None:
+    (tmp_path / "var/lib/private").mkdir(parents=True)
+    (tmp_path / "var/lib/private/age-key.txt").write_bytes(b"x")
+    with pytest.raises(ValueError, match="var/lib/private"):
+        open_directories(tmp_path)
