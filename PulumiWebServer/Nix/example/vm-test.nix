@@ -11,6 +11,16 @@
 }: let
   lib = pkgs.lib;
   droplet = lib.importJSON ./droplet.json;
+  # An image for a pipeline step, since the VM can't pull one: a shell, as Woodpecker's steps need.
+  stepImage = pkgs.dockerTools.buildImage {
+    name = "woodpecker-test-step";
+    tag = "latest";
+    copyToRoot = pkgs.buildEnv {
+      name = "step-root";
+      paths = [pkgs.busybox];
+      pathsToLink = ["/bin"];
+    };
+  };
   serverIPv4 = droplet.public.ipv4.address;
   serverIPv6 = droplet.public.ipv6.address;
   # Every address the droplet description gives the public interface, as `ip` prints it.
@@ -140,6 +150,8 @@ in
       imports = modules;
 
       virtualisation.memorySize = 6144;
+      # The store image holds only the system's closure, and the pipeline subtest needs these.
+      virtualisation.additionalPaths = [stepImage pkgs.woodpecker-cli];
 
       services.puregym-container.authUrl = "http://${droplet.public.ipv4.gateway}:8080/connect/token";
       services.puregym-container.apiUrl = "http://${droplet.public.ipv4.gateway}:8080/api";
@@ -471,6 +483,53 @@ in
               f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {restarted}",
               timeout=120,
           )
+
+      # Pipelines run whatever their images and commands do, so the Docker which the agent drives
+      # mustn't be root, nor share users with the host or any container; and it must still run them.
+      with subtest("Woodpecker's Docker isn't root, and runs a pipeline"):
+          agent = "woodpecker-agent-docker-agent"
+          environment = server.succeed(f"systemctl show --property=Environment --value {agent}").split()
+          docker_hosts = [e.removeprefix("DOCKER_HOST=") for e in environment if e.startswith("DOCKER_HOST=")]
+          docker_host = docker_hosts[0] if docker_hosts else "unix:///var/run/docker.sock"
+          socket = docker_host.removeprefix("unix://")
+          daemons = server.succeed("ps -o uid= -o pid= -C dockerd || true").split("\n")
+          root_daemons = [line for line in daemons if line.split() and line.split()[0] == "0"]
+          assert not root_daemons, f"Docker runs as root: {root_daemons}"
+          socket_owner = server.succeed(f"stat --format=%u {socket}").strip()
+          assert socket_owner != "0", f"the agent's Docker socket {socket} is root's"
+          server.fail("test -S /run/docker.sock")
+
+          # The daemon's own range of host UIDs and GIDs is apart from the host's and the containers'.
+          [daemon_pid] = [line.split()[1] for line in daemons if line.split()]
+          for kind, kind_ranges in ranges.items():
+              mapping = [line.split() for line in server.succeed(f"cat /proc/{daemon_pid}/{kind}_map").splitlines()]
+              # Root in the daemon's namespace is the daemon's own user, which is a host user.
+              subordinate = [(int(outside), int(outside) + int(length)) for inside, outside, length in mapping if inside != "0"]
+              assert subordinate, f"Docker's {kind} map is {mapping}"
+              kind_ranges.extend((start, end, "Woodpecker's Docker") for start, end in subordinate)
+          for kind, intervals in ranges.items():
+              ordered = sorted(intervals)
+              for (_, end, first), (start, _, second) in itertools.pairwise(ordered):
+                  assert end <= start, f"{first} and {second} share host {kind}s from {start}"
+
+          # A pipeline step, through Woodpecker's Docker backend, on the agent's daemon, as its user.
+          user = server.succeed(f"systemctl show --property=User --value {agent}").strip() or "root"
+          workflow = (
+              "skip_clone: true\n"
+              + "steps:\n"
+              + "  - name: greet\n"
+              + "    image: woodpecker-test-step:latest\n"
+              + "    commands:\n"
+              + "      - echo pipeline-ran-in-rootless-docker\n"
+          )
+          repo = "/tmp/woodpecker-test-repo"
+          server.succeed(f"mkdir -p {repo} && printf %s {shlex.quote(workflow)} > {repo}/.woodpecker.yaml && chown -R {user} {repo}")
+          as_agent = f"runuser -u {user} -- env DOCKER_HOST={docker_host}"
+          server.succeed(f"{as_agent} ${pkgs.docker}/bin/docker load --input ${stepImage}")
+          output = server.succeed(
+              f"cd {repo} && {as_agent} HOME={repo} ${lib.getExe pkgs.woodpecker-cli} exec --backend-engine docker .woodpecker.yaml 2>&1"
+          )
+          assert "pipeline-ran-in-rootless-docker" in output, output
 
       # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
       # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
