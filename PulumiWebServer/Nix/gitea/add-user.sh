@@ -53,6 +53,10 @@ if [ -n "$WOODPECKER_OAUTH_REDIRECT" ]; then
   OAUTH_ID_FILE="/preserve/gitea/data/woodpecker-oauth-id"
   OAUTH_SECRET_FILE="/preserve/gitea/data/woodpecker-oauth-secret"
 
+  write_credential() {
+    printf '%s\n' "$2" > "$1.new" && chmod 640 "$1.new" && mv "$1.new" "$1"
+  }
+
   wait_for_api
 
   # Check if OAuth app already exists (by checking if we have stored credentials)
@@ -91,11 +95,14 @@ if [ -n "$WOODPECKER_OAUTH_REDIRECT" ]; then
       CLIENT_SECRET=$(echo "$RESPONSE" | jq -r '.client_secret')
 
       if [ -n "$CLIENT_ID" ] && [ "$CLIENT_ID" != "null" ] && [ -n "$CLIENT_SECRET" ] && [ "$CLIENT_SECRET" != "null" ]; then
-        echo "$CLIENT_ID" > "$OAUTH_ID_FILE"
-        chmod 640 "$OAUTH_ID_FILE"
-        echo "$CLIENT_SECRET" > "$OAUTH_SECRET_FILE"
-        chmod 640 "$OAUTH_SECRET_FILE"
-        echo "Woodpecker OAuth app created with client_id: ${CLIENT_ID}"
+        # Woodpecker's server starts when the id is written, so the secret goes first, and each is
+        # renamed into place so that it's never seen half-written.
+        if write_credential "$OAUTH_SECRET_FILE" "$CLIENT_SECRET" && write_credential "$OAUTH_ID_FILE" "$CLIENT_ID"; then
+          echo "Woodpecker OAuth app created with client_id: ${CLIENT_ID}"
+        else
+          echo "Failed to write the OAuth credentials"
+          EXITCODE=1
+        fi
       else
         echo "Failed to parse OAuth response: $RESPONSE"
         EXITCODE=1

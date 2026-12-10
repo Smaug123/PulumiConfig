@@ -109,9 +109,8 @@ in
     # production server's rate limits. Every certificate must come from there.
     productionCerts = builtins.attrNames (lib.filterAttrs (_: cert: cert.server != "https://acme-staging-v02.api.letsencrypt.org/directory") cfg.security.acme.certs);
 
-    # The services which read the secrets: the containers which a secret is mounted into, and these on
-    # the host, which aren't taken from the configuration under test. Woodpecker's server and agent
-    # read the secrets through the environment file which woodpecker-secret makes from them.
+    # The services which read the secrets: the containers which a secret is mounted into, and the
+    # services on the host which systemd passes a secret to with LoadCredential.
     secretReaders =
       map (c: "container@${c}.service") (builtins.filter (c:
         lib.any (from: lib.hasPrefix "${s.json-secrets.secretsDir}/" from) (lib.mapAttrsToList (mountPoint: mount:
@@ -120,7 +119,10 @@ in
           else mountPoint)
         cfg.containers.${c}.bindMounts))
       containers)
-      ++ ["miniflux-db-password.service" "woodpecker-secret.service" "woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
+      ++ map (name: "${name}.service") (lib.attrNames (lib.filterAttrs (_: service:
+        lib.any (credential: lib.hasInfix ":${s.json-secrets.secretsDir}/" credential)
+        (lib.toList (service.serviceConfig.LoadCredential or [])))
+      cfg.systemd.services));
 
     # localhost serves nginx's status page to Prometheus, and isn't a site.
     sites = builtins.filter (name: name != "localhost") virtualHosts;
@@ -521,8 +523,10 @@ in
                   server.require_unit_state(unit, "active")
 
           def wait_for_services() -> None:
+              # Not wait_for_unit, which gives up on a unit which is inactive with nothing queued, as
+              # Woodpecker's server is until Gitea has made its credentials.
               for unit in units:
-                  server.wait_for_unit(unit)
+                  server.wait_until_succeeds(f"systemctl is-active {unit}", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
@@ -801,8 +805,8 @@ in
               }
 
           before_restart = running_since()
-          # woodpecker-secret runs once and exits. Every other service which reads the secrets runs throughout.
-          not_running = sorted(secret_readers - before_restart.keys() - {"woodpecker-secret.service"})
+          # Every service which reads the secrets runs throughout.
+          not_running = sorted(secret_readers - before_restart.keys())
           assert not not_running, f"services which read the secrets but weren't running: {not_running}"
           server.succeed("systemctl restart json-secrets")
           # json-secrets queues the restarts without waiting for them.

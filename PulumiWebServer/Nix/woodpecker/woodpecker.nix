@@ -5,6 +5,11 @@
   ...
 }: let
   cfg = config.services.woodpecker-config;
+  # gitea-add-user writes Woodpecker's OAuth credentials here, in Gitea's data directory, once Gitea
+  # has made the application: the secret first, then the id, each renamed into place whole.
+  oauthIdFile = "/preserve/gitea/data/woodpecker-oauth-id";
+  oauthSecretFile = "/preserve/gitea/data/woodpecker-oauth-secret";
+  agentSecretFile = "${config.services.json-secrets.secretsDir}/woodpecker_agent_secret";
 in {
   options.services.woodpecker-config = {
     enable = lib.mkEnableOption "Woodpecker CI server";
@@ -41,8 +46,6 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    # Secrets are managed by json-secrets
-
     services.woodpecker-server = {
       enable = true;
       # The server keeps its data in SQLite, its default database, but Woodpecker only includes
@@ -63,15 +66,53 @@ in {
         # also asks DNS for the name's service configuration, which /etc/hosts can't answer, so it
         # couldn't connect while DNS wasn't answering.
         WOODPECKER_GRPC_ADDR = "127.0.0.1:${toString cfg.grpc-port}";
+        # The server runs as a dynamic user, which can't read these files, so systemd passes it
+        # copies (LoadCredential, below), and %d is where they are.
+        WOODPECKER_GITEA_CLIENT_FILE = "%d/gitea_client";
+        WOODPECKER_GITEA_SECRET_FILE = "%d/gitea_secret";
+        WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
       };
-      environmentFile = "/preserve/woodpecker/woodpecker-combined-secrets.txt";
+    };
+
+    systemd.services.woodpecker-server = {
+      serviceConfig.LoadCredential = [
+        "gitea_client:${oauthIdFile}"
+        "gitea_secret:${oauthSecretFile}"
+        "agent_secret:${agentSecretFile}"
+      ];
+      # Until Gitea has made the OAuth application, as on a fresh install, there's nothing to sign in
+      # with, so starting the server does nothing, rather than waiting or failing. Once the
+      # credentials are written, woodpecker-credentials starts it.
+      unitConfig.ConditionPathExists = [oauthIdFile oauthSecretFile];
+    };
+
+    # Starts the server again whenever gitea-add-user writes or removes the credentials: on a fresh
+    # install, once Gitea has made the application, and whenever it replaces one which has gone, so
+    # that the server signs in with the current one. The server reads them only as it starts.
+    # PathChanged= acts on each change, unlike PathExists=, which would also start the server
+    # whenever a backup stopped it.
+    systemd.paths.woodpecker-credentials = {
+      wantedBy = ["paths.target"];
+      pathConfig.PathChanged = oauthIdFile;
+    };
+    systemd.services.woodpecker-credentials = {
+      description = "Start Woodpecker's server with Gitea's current OAuth credentials";
+      # A restore replaces Gitea's data, credentials and all, and this would start the server partway
+      # through. The backups stop this unit with the others, and keep it from starting until they
+      # finish, so a restore triggers it harmlessly. Several changes in a row each trigger it.
+      unitConfig.StartLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "oneshot";
+        # Without --no-block this would wait for the server, which could be waiting for its own turn.
+        ExecStart = "${pkgs.systemd}/bin/systemctl --no-block restart woodpecker-server.service";
+      };
     };
 
     # The server runs as a dynamic user, whose state systemd keeps under /var/lib/private. The
     # agent is stopped with it, since it can do nothing while the server is stopped.
     services.backups.sources.woodpecker = {
       paths = ["/var/lib/private/woodpecker-server"];
-      units = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
+      units = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service" "woodpecker-credentials.service"];
     };
 
     services.woodpecker-agents = {
@@ -82,29 +123,13 @@ in {
           environment = {
             WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
             WOODPECKER_BACKEND = "docker";
+            WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
           };
-          environmentFile = ["/preserve/woodpecker/woodpecker-combined-secrets.txt"];
         };
       };
     };
 
-    systemd.services.woodpecker-secret = {
-      description = "ensure woodpecker secrets are in place";
-      wantedBy = ["multi-user.target" "woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
-      # Gitea's container writes the OAuth credentials which this waits for. It starts at boot by
-      # itself, so this doesn't start it too, which would undo stopping it on purpose.
-      after = ["container@gitea.service"];
-      before = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
-      script = builtins.readFile ./secrets.sh;
-      serviceConfig = {
-        Restart = "no";
-        Type = "oneshot";
-        User = "root";
-      };
-      environment = {
-        OPENSSL = "${pkgs.openssl}/bin/openssl";
-      };
-    };
+    systemd.services.woodpecker-agent-docker-agent.serviceConfig.LoadCredential = ["agent_secret:${agentSecretFile}"];
 
     services.nginx.virtualHosts."${cfg.subdomain}.${cfg.domain}" = {
       forceSSL = true;
