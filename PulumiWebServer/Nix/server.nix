@@ -5,6 +5,7 @@
   imports = [
     ./apps/apps.nix
     ./backups/backups.nix
+    ./container-host-address.nix
     ./container-journal.nix
     ./digitalocean/networking.nix
     ./radicale/radicale-container.nix
