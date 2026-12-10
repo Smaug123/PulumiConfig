@@ -26,13 +26,16 @@ signatures (see the builder's signing key in the nix-darwin configuration). It p
 the secrets, encrypted to that key, where the configuration's json-secrets module reads them, so that
 they decrypt on first boot. The secrets can be given as plaintext JSON (--secrets), or already
 encrypted to the key (--encrypted-secrets), such as another server's /etc/secrets.json.age. Either
-way, install first checks that they decrypt with the key to valid JSON.
+way, install first checks that they decrypt with the key to valid JSON. It also makes the new
+system's ed25519 host key and puts it in place, and once the install has finished, records its public
+key in known_hosts in place of Ubuntu's, and checks that the new system answers SSH with it. So SSH to
+the installed system is authenticated from the first connection.
 
 nixos-anywhere turns off host key checking for all its own connections (booting its installer by
 kexec changes the host key), including the one which carries the age key and the encrypted secrets,
 so the check above authenticates the droplet only before installation starts. An attacker able to
 intercept SSH to the droplet's address during the install would receive the age key, and with it
-the secrets.
+the secrets, and the new host key.
 
 `create` needs doctl, authenticated with `doctl auth init`; `install` needs nixos-anywhere and age.
 The repository's dev shell has them all.
@@ -236,6 +239,25 @@ def extra_file_path(path: str) -> Path:
     return Path(*posix.parts[1:])
 
 
+def ed25519_host_key(host_keys: list[dict[str, Any]]) -> str:
+    """Where the configuration's sshd keeps its ed25519 host key, which install provides."""
+    paths = [key["path"] for key in host_keys if key.get("type") == "ed25519"]
+    if len(paths) != 1:
+        raise ValueError(f"expected one ed25519 host key in services.openssh.hostKeys, found {len(paths)}")
+    [path] = paths
+    if not isinstance(path, str):
+        raise ValueError(f"expected the ed25519 host key's path to be a string, found {path!r}")
+    return path
+
+
+def known_hosts_line(destination: str, public_key: str) -> str:
+    """The known_hosts line which makes SSH to destination, such as root@203.0.113.7, trust exactly
+    public_key, an OpenSSH public key such as `ssh-ed25519 AAAA... comment`."""
+    host = destination.rpartition("@")[2]
+    key_type, key = public_key.split()[:2]
+    return f"{host} {key_type} {key}"
+
+
 # Everything below performs effects.
 
 
@@ -333,6 +355,7 @@ INSTALL_VALUES = """c: let
 in {
   droplet = if networking.enable then networking.droplet else null;
   ageKeyFile = toString secrets.ageKeyFile;
+  hostKeys = c.services.openssh.hostKeys;
   encryptedSecretsFile = toString secrets.encryptedSecretsFile;
   toplevel = c.system.build.toplevel.drvPath;
   disko = c.system.build.diskoScript.drvPath;
@@ -359,6 +382,18 @@ def secrets_ciphertext(args: argparse.Namespace) -> bytes:
     return ciphertext
 
 
+def write_host_key(extra: Path, path: str) -> str:
+    """Generates an ed25519 host key where path, on the new system, goes under extra, and returns
+    its public key."""
+    private = extra / extra_file_path(path)
+    private.parent.mkdir(parents=True, exist_ok=True)
+    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(private)])
+    public = private.with_name(private.name + ".pub")
+    os.chmod(private, 0o600)
+    os.chmod(public, 0o644)
+    return public.read_text().strip()
+
+
 def realise(build_host: str, drv: str) -> str:
     [out] = run(["ssh", build_host, "nix-store", "--realise", drv]).split()
     return out
@@ -380,6 +415,7 @@ def install(args: argparse.Namespace) -> int:
         return 1
     expected = evaluated["droplet"]
     key_path, secrets_path = extra_file_path(evaluated["ageKeyFile"]), extra_file_path(evaluated["encryptedSecretsFile"])
+    host_key_path = ed25519_host_key(evaluated["hostKeys"])
 
     ssh_options = ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={args.known_hosts}"]
     droplet = parse_metadata(fetch_metadata(args.host, ssh_options))
@@ -408,10 +444,19 @@ def install(args: argparse.Namespace) -> int:
         secrets.write_bytes(encrypted)
         for path in (key, secrets):
             os.chmod(path, 0o600)
+        # The new system's host key is made here, so that SSH to it can be authenticated from the
+        # first connection, rather than trusting whatever key it offers then.
+        host_key = write_host_key(Path(extra), host_key_path)
         result = subprocess.run(["nixos-anywhere", "--store-paths", disko, toplevel, "--extra-files", extra, args.host])
     if result.returncode != 0:
         return result.returncode
-    print(f"Installed. {args.known_hosts} holds the droplet's Ubuntu host key, which no longer applies.")
+    args.known_hosts.write_text(known_hosts_line(args.host, host_key) + "\n")
+    try:
+        wait_for_ssh(args.host, ssh_options)
+    except RuntimeError as e:
+        print(f"Installed, but the new system doesn't answer SSH with the host key made for it: {e}", file=sys.stderr)
+        return 1
+    print(f"Installed. {args.known_hosts} holds the new system's host key, and it answers SSH with that.")
     return 0
 
 
