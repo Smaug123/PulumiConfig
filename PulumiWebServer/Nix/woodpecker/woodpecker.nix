@@ -174,7 +174,9 @@ in {
         Group = dockerUser;
         Type = "notify";
         NotifyAccess = "all";
-        ExecStart = "${pkgs.docker}/bin/dockerd-rootless";
+        # systemd's cgroup driver would put containers in a login session's user slice, which a
+        # system service hasn't; cgroupfs puts them beneath this service's own, delegated, cgroup.
+        ExecStart = "${pkgs.docker}/bin/dockerd-rootless --exec-opt native.cgroupdriver=cgroupfs";
         ExecReload = "${pkgs.procps}/bin/kill -s HUP $MAINPID";
         Restart = "always";
         RestartSec = 2;
