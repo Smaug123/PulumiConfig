@@ -145,6 +145,13 @@ in
       services.puregym-container.apiUrl = "http://${droplet.public.ipv4.gateway}:8080/api";
       virtualisation.cores = 4;
       virtualisation.diskSize = 8192;
+      # The containers' user namespaces ID-map the store, which the store shared from the machine
+      # running the test can't be; a store image, as a server's store on its own disk, can.
+      virtualisation.useNixStoreImage = true;
+      virtualisation.writableStore = false;
+      # A store image comes without the Nix database, which the containers module bind-mounts into
+      # each container, and which a server always has.
+      systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -"];
 
       # One NIC, on the test network, with the droplet's public MAC, standing in for its public
       # interface. It's attached with QEMU's own flags rather than through virtualisation.vlans or
@@ -220,6 +227,7 @@ in
     assert lib.assertMsg (missingBackupSources == []) "services whose data the example should back up, but doesn't: ${toString missingBackupSources}";
     assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}";
     assert lib.assertMsg (productionCerts == []) "certificates which don't come from Let's Encrypt's staging server: ${toString productionCerts}"; ''
+      import itertools
       import json
       import shlex
       import urllib.parse
@@ -239,6 +247,33 @@ in
       with subtest("containers start"):
           for c in containers:
               server.wait_for_unit(f"container@{c}.service")
+
+      # Each container has ranges of host UIDs and GIDs of its own, apart from the host's and every
+      # other container's, so that none of its users, root included, is a user on the host or in
+      # another container. Its files on disk keep the host's ownership, which an ID-mapped mount
+      # translates, rather than being changed to that range; and as seen from inside, the store is
+      # still root's, as sudo requires of its plugins, and root can still write its own Nix state.
+      with subtest("no container's users are the host's"):
+          ranges: dict[str, list[tuple[int, int, str]]] = {"uid": [(0, 65536, "the host")], "gid": [(0, 65536, "the host")]}
+          for c in containers:
+              leader = server.succeed(f"machinectl show {c} --property=Leader --value").strip()
+              for kind, kind_ranges in ranges.items():
+                  mapping = [line.split() for line in server.succeed(f"cat /proc/{leader}/{kind}_map").splitlines()]
+                  assert len(mapping) == 1 and mapping[0][0] == "0", f"{c}'s {kind} map is {mapping}"
+                  [[_, outside, length]] = mapping
+                  kind_ranges.append((int(outside), int(outside) + int(length), c))
+              owner = server.succeed(f"stat --format=%u /var/lib/nixos-containers/{c}/etc").strip()
+              assert owner == "0", f"{c}'s files were given to host UID {owner}"
+              status, output = server.execute(
+                  f"systemd-run --machine={c} --wait --pipe --quiet -- /bin/sh -c "
+                  + "'test ! -e /run/wrappers/bin/sudo || /run/wrappers/bin/sudo -n /run/current-system/sw/bin/true 2>&1'"
+              )
+              assert status == 0, f"sudo in {c} failed: {output}"
+              server.succeed(f"systemd-run --machine={c} --wait --pipe --quiet -- /bin/sh -c 'test -L /nix/var/nix/gcroots/booted-system'")
+          for kind, intervals in ranges.items():
+              ordered = sorted(intervals)
+              for (_, end, first), (start, _, second) in itertools.pairwise(ordered):
+                  assert end <= start, f"{first} and {second} share host {kind}s from {start}"
 
       # systemd can't start a unit whose file it can't use, and refuses a whole systemctl command
       # which names one, so no unit on the host or in any container may have such a file.

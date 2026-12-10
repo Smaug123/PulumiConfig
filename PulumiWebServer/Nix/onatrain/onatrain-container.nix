@@ -65,12 +65,6 @@ in {
           hostPath = "/run/secrets/onatrain_darwin_arrivals_api_key";
           isReadOnly = true;
         };
-        # Bind-mount the onatrain package from the host's nix store
-        onatrain-package = {
-          hostPath = "${onatrain}";
-          mountPoint = "${onatrain}";
-          isReadOnly = true;
-        };
       };
 
       config = {
