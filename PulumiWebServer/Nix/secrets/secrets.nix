@@ -22,7 +22,6 @@
       "container@miniflux.service"
     ]
     ++ lib.optionals config.services.woodpecker-config.enable [
-      "woodpecker-secret.service"
       "woodpecker-server.service"
       "woodpecker-agent-docker-agent.service"
     ]
@@ -92,7 +91,11 @@ in {
       after = ["json-secrets.service"];
       wants = ["json-secrets.service"];
     };
-    systemd.services.woodpecker-secret = lib.mkIf config.services.woodpecker-config.enable {
+    systemd.services.woodpecker-server = lib.mkIf config.services.woodpecker-config.enable {
+      after = ["json-secrets.service"];
+      wants = ["json-secrets.service"];
+    };
+    systemd.services.woodpecker-agent-docker-agent = lib.mkIf config.services.woodpecker-config.enable {
       after = ["json-secrets.service"];
       wants = ["json-secrets.service"];
     };

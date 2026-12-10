@@ -109,9 +109,8 @@ in
     # production server's rate limits. Every certificate must come from there.
     productionCerts = builtins.attrNames (lib.filterAttrs (_: cert: cert.server != "https://acme-staging-v02.api.letsencrypt.org/directory") cfg.security.acme.certs);
 
-    # The services which read the secrets: the containers which a secret is mounted into, and these on
-    # the host, which aren't taken from the configuration under test. Woodpecker's server and agent
-    # read the secrets through the environment file which woodpecker-secret makes from them.
+    # The services which read the secrets: the containers which a secret is mounted into, and the
+    # services on the host which systemd passes a secret to with LoadCredential.
     secretReaders =
       map (c: "container@${c}.service") (builtins.filter (c:
         lib.any (from: lib.hasPrefix "${s.json-secrets.secretsDir}/" from) (lib.mapAttrsToList (mountPoint: mount:
@@ -120,7 +119,10 @@ in
           else mountPoint)
         cfg.containers.${c}.bindMounts))
       containers)
-      ++ ["miniflux-db-password.service" "woodpecker-secret.service" "woodpecker-server.service" "woodpecker-agent-docker-agent.service"];
+      ++ map (name: "${name}.service") (lib.attrNames (lib.filterAttrs (_: service:
+        lib.any (credential: lib.hasInfix ":${s.json-secrets.secretsDir}/" credential)
+        (lib.toList (service.serviceConfig.LoadCredential or [])))
+      cfg.systemd.services));
 
     # localhost serves nginx's status page to Prometheus, and isn't a site.
     sites = builtins.filter (name: name != "localhost") virtualHosts;
@@ -220,6 +222,7 @@ in
     assert lib.assertMsg (productionCerts == []) "certificates which don't come from Let's Encrypt's staging server: ${toString productionCerts}"; ''
       import json
       import shlex
+      import urllib.parse
 
       sites = json.loads('${builtins.toJSON sites}')
       proxied_sites = set(json.loads('${builtins.toJSON expectedProxiedSites}'))
@@ -425,6 +428,39 @@ in
               timeout=120,
           )
 
+      # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
+      # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
+      # Woodpecker must start once gitea-add-user has made them. Here gitea-add-user finds no
+      # credentials, as on a fresh install, and makes a new application.
+      with subtest("Woodpecker starts once Gitea has made its credentials, without waiting for them"):
+          oauth_id_file = "/preserve/gitea/data/woodpecker-oauth-id"
+          server.succeed("systemctl stop woodpecker-server container@gitea")
+          server.succeed(f"rm {oauth_id_file} /preserve/gitea/data/woodpecker-oauth-secret")
+          # timeout exits 124 if the start is still waiting.
+          start_status, start_output = server.execute("timeout 30 systemctl start woodpecker-server 2>&1")
+          waiting = server.succeed("systemctl list-jobs --no-legend 'woodpecker*'").strip()
+          state = server.succeed("systemctl show --property=ActiveState --value woodpecker-server").strip()
+          assert (start_status, waiting, state) == (0, "", "inactive"), (
+              f"starting Woodpecker without Gitea's credentials exited {start_status} ({start_output.strip()!r}), "
+              + f"left Woodpecker {state}, and left these jobs: {waiting!r}"
+          )
+          server.succeed("systemctl start container@gitea")
+          server.wait_until_succeeds(f"test -s {oauth_id_file}", timeout=300)
+          server.wait_until_succeeds("systemctl is-active woodpecker-server", timeout=120)
+
+      # Woodpecker sends people to sign in at Gitea with the OAuth client which Gitea made for it,
+      # which the previous subtest has just replaced.
+      with subtest("Woodpecker signs in through Gitea's current OAuth client"):
+          client_id = server.succeed(f"cat {oauth_id_file}").strip()
+          # The server has only just started, and may not be listening yet.
+          location = server.wait_until_succeeds(
+              "curl --silent --output /dev/null --write-out '%{redirect_url}' "
+              + "http://127.0.0.1:${toString s.woodpecker-config.port}/authorize",
+              timeout=60,
+          )
+          query = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+          assert query.get("client_id") == [client_id], f"Woodpecker sends people to {location!r}, not to client {client_id}"
+
       # domain-expiry looks the dates up once a day, and also soon after boot, so that a fresh machine
       # doesn't go without them for a day. It can't reach the registries here, so it need only start.
       with subtest("domain-expiry looks up the dates soon after boot"):
@@ -489,8 +525,10 @@ in
                   server.require_unit_state(unit, "active")
 
           def wait_for_services() -> None:
+              # Not wait_for_unit, which gives up on a unit which is inactive with nothing queued, as
+              # Woodpecker's server is until Gitea has made its credentials.
               for unit in units:
-                  server.wait_for_unit(unit)
+                  server.wait_until_succeeds(f"systemctl is-active {unit}", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
@@ -769,8 +807,8 @@ in
               }
 
           before_restart = running_since()
-          # woodpecker-secret runs once and exits. Every other service which reads the secrets runs throughout.
-          not_running = sorted(secret_readers - before_restart.keys() - {"woodpecker-secret.service"})
+          # Every service which reads the secrets runs throughout.
+          not_running = sorted(secret_readers - before_restart.keys())
           assert not not_running, f"services which read the secrets but weren't running: {not_running}"
           server.succeed("systemctl restart json-secrets")
           # json-secrets queues the restarts without waiting for them.
@@ -878,6 +916,41 @@ in
           server.succeed("rm -r /var/lib/nixos-containers/gitea/failing-curl")
           assert oauth_credentials() == credentials, f"a failed listing changed Woodpecker's OAuth credentials:\n{output}"
           assert exit_code != 0, f"gitea-add-user succeeded although it couldn't list the applications:\n{output}"
+
+      # gitea-add-user writes the OAuth secret and then the id, and Woodpecker takes the id's presence
+      # to mean both are there. A run which stops between the two must leave no id, so that the next
+      # run makes a new application rather than keep an id which doesn't match the secret. Here a
+      # stand-in for mv fails to put the id in place, after a run found the secret missing.
+      with subtest("gitea-add-user never leaves an OAuth id beside a secret it doesn't match"):
+          oauth_dir = "/preserve/gitea/data"
+          real_mv = server.succeed(f"(PATH={unit_path}; command -v mv)").strip()
+          failing_mv = (
+              "#!/bin/sh\n"
+              + "case \"$*\" in *woodpecker-oauth-id) exit 1 ;; esac\n"
+              + f"exec {real_mv} \"$@\"\n"
+          )
+          server.succeed("mkdir -p /var/lib/nixos-containers/gitea/failing-mv")
+          server.succeed(f"printf %s {shlex.quote(failing_mv)} > /var/lib/nixos-containers/gitea/failing-mv/mv")
+          server.succeed("chmod -R a+rx /var/lib/nixos-containers/gitea/failing-mv")
+          server.succeed(f"rm {oauth_dir}/woodpecker-oauth-secret")
+          run_add_user = "nixos-container run gitea -- runuser -u gitea -- env " + " ".join(shlex.quote(v) for v in unit_env)
+          exit_code, output = server.execute(f"{run_add_user} PATH=/failing-mv:{unit_path} {add_user}")
+          server.succeed("rm -r /var/lib/nixos-containers/gitea/failing-mv")
+          id_left, _ = server.execute(f"test -e {oauth_dir}/woodpecker-oauth-id")
+          assert (exit_code != 0, id_left != 0) == (True, True), (
+              f"after failing to write the id, gitea-add-user exited {exit_code} and "
+              + ("removed" if id_left else "left") + f" the old id:\n{output}"
+          )
+          # The next run makes a whole new pair, and Woodpecker starts with it.
+          server.succeed(f"{run_add_user} {add_user}")
+          client_id = server.succeed(f"cat {oauth_dir}/woodpecker-oauth-id").strip()
+          location = server.wait_until_succeeds(
+              "curl --silent --output /dev/null --write-out '%{redirect_url}' "
+              + "http://127.0.0.1:${toString s.woodpecker-config.port}/authorize",
+              timeout=120,
+          )
+          query = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+          assert query.get("client_id") == [client_id], f"Woodpecker sends people to {location!r}, not to client {client_id}"
 
       # The PureGym server signs in with the member's email address and PIN, and reports how many
       # people are in each gym, as Prometheus asks for it. The stand-in for PureGym's API answers only
