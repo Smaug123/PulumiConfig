@@ -220,6 +220,7 @@ in
     assert lib.assertMsg (productionCerts == []) "certificates which don't come from Let's Encrypt's staging server: ${toString productionCerts}"; ''
       import json
       import shlex
+      import urllib.parse
 
       sites = json.loads('${builtins.toJSON sites}')
       proxied_sites = set(json.loads('${builtins.toJSON expectedProxiedSites}'))
@@ -424,6 +425,37 @@ in
               f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {restarted}",
               timeout=120,
           )
+
+      # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
+      # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
+      # Woodpecker must start once gitea-add-user has made them. Here gitea-add-user finds no
+      # credentials, as on a fresh install, and makes a new application.
+      with subtest("Woodpecker starts once Gitea has made its credentials, without waiting for them"):
+          oauth_id_file = "/preserve/gitea/data/woodpecker-oauth-id"
+          server.succeed("systemctl stop woodpecker-server container@gitea")
+          server.succeed(f"rm {oauth_id_file} /preserve/gitea/data/woodpecker-oauth-secret")
+          # timeout exits 124 if the start is still waiting.
+          start_status, start_output = server.execute("timeout 30 systemctl start woodpecker-server 2>&1")
+          waiting = server.succeed("systemctl list-jobs --no-legend 'woodpecker*'").strip()
+          state = server.succeed("systemctl show --property=ActiveState --value woodpecker-server").strip()
+          assert (start_status, waiting, state) == (0, "", "inactive"), (
+              f"starting Woodpecker without Gitea's credentials exited {start_status} ({start_output.strip()!r}), "
+              + f"left Woodpecker {state}, and left these jobs: {waiting!r}"
+          )
+          server.succeed("systemctl start container@gitea")
+          server.wait_until_succeeds(f"test -s {oauth_id_file}", timeout=300)
+          server.wait_until_succeeds("systemctl is-active woodpecker-server", timeout=120)
+
+      # Woodpecker sends people to sign in at Gitea with the OAuth client which Gitea made for it,
+      # which the previous subtest has just replaced.
+      with subtest("Woodpecker signs in through Gitea's current OAuth client"):
+          client_id = server.succeed(f"cat {oauth_id_file}").strip()
+          location = server.succeed(
+              "curl --silent --output /dev/null --write-out '%{redirect_url}' "
+              + "http://127.0.0.1:${toString s.woodpecker-config.port}/authorize"
+          )
+          query = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+          assert query.get("client_id") == [client_id], f"Woodpecker sends people to {location!r}, not to client {client_id}"
 
       # domain-expiry looks the dates up once a day, and also soon after boot, so that a fresh machine
       # doesn't go without them for a day. It can't reach the registries here, so it need only start.
