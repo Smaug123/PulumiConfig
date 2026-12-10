@@ -764,6 +764,23 @@ in
               + "--command=\"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'miniflux' AND query LIKE '%pg_sleep%'\""
           )
 
+          # Restores which fail after replacing the databases, here because a file can't be deleted,
+          # keep only the first set of databases they replaced: the data from before any restore.
+          # Those which later attempts replace are only what an earlier attempt restored.
+          chattr = "${pkgs.e2fsprogs}/bin/chattr"
+          server.succeed(f"{chattr} +i {created_after_backup}")
+          for _ in range(2):
+              refusal = server.fail("restore-backup 2>&1")
+              assert "may be partly replaced" in refusal, refusal
+          replaced = [db for db in scratch_databases() if db.startswith("backup_replaced_")]
+          assert len(replaced) == 1, f"failed restores kept {replaced}, not one database"
+          kept = server.succeed(
+              f"runuser -u postgres -- psql --tuples-only --no-align --dbname={replaced[0]} "
+              + "--command='SELECT tablename FROM pg_tables'"
+          ).split()
+          assert "created_after_backup" in kept, f"the database kept isn't the one from before the restores: {kept}"
+          server.succeed(f"{chattr} -i {created_after_backup}")
+
           # The restore which finishes starts every service.
           server.succeed("restore-backup")
 
