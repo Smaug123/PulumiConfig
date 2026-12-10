@@ -452,9 +452,11 @@ in
       # which the previous subtest has just replaced.
       with subtest("Woodpecker signs in through Gitea's current OAuth client"):
           client_id = server.succeed(f"cat {oauth_id_file}").strip()
-          location = server.succeed(
+          # The server has only just started, and may not be listening yet.
+          location = server.wait_until_succeeds(
               "curl --silent --output /dev/null --write-out '%{redirect_url}' "
-              + "http://127.0.0.1:${toString s.woodpecker-config.port}/authorize"
+              + "http://127.0.0.1:${toString s.woodpecker-config.port}/authorize",
+              timeout=60,
           )
           query = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
           assert query.get("client_id") == [client_id], f"Woodpecker sends people to {location!r}, not to client {client_id}"
