@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
 
 from provision import (
     Droplet,
@@ -16,9 +16,12 @@ from provision import (
     droplet_mismatches,
     existing_droplet,
     extra_file_path,
+    ed25519_host_key,
+    known_hosts_line,
     parse_metadata,
     public_ipv4,
     secrets_ciphertext,
+    write_host_key,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -281,3 +284,48 @@ def test_secrets_which_are_not_json_are_rejected(tmp_path: Path) -> None:
     (tmp_path / "secrets.json").write_text("not json")
     with pytest.raises(ValueError):
         secrets_ciphertext(install_args(key, secrets=tmp_path / "secrets.json"))
+
+
+def test_the_ed25519_host_key_is_the_one_installed() -> None:
+    host_keys: list[dict[str, Any]] = [
+        {"bits": 4096, "path": "/etc/ssh/ssh_host_rsa_key", "type": "rsa"},
+        {"path": "/etc/ssh/ssh_host_ed25519_key", "type": "ed25519"},
+    ]
+    assert ed25519_host_key(host_keys) == "/etc/ssh/ssh_host_ed25519_key"
+
+
+def test_a_configuration_without_an_ed25519_host_key_is_refused() -> None:
+    with pytest.raises(ValueError, match="ed25519"):
+        ed25519_host_key([{"bits": 4096, "path": "/etc/ssh/ssh_host_rsa_key", "type": "rsa"}])
+
+
+def test_a_generated_host_key_is_private_and_matches_its_public_key(tmp_path: Path) -> None:
+    public = write_host_key(tmp_path, "/etc/ssh/ssh_host_ed25519_key")
+    private = tmp_path / "etc/ssh/ssh_host_ed25519_key"
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "etc/ssh/ssh_host_ed25519_key.pub").stat().st_mode & 0o777 == 0o644
+    derived = subprocess.run(["ssh-keygen", "-y", "-f", str(private)], capture_output=True, text=True, check=True).stdout
+    assert derived.split()[:2] == public.split()[:2]
+    assert public.startswith("ssh-ed25519 ")
+
+
+@pytest.fixture(scope="module")
+def host_public_key(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return write_host_key(tmp_path_factory.mktemp("host-key"), "/etc/ssh/ssh_host_ed25519_key")
+
+
+# Each example runs ssh-keygen, whose time varies.
+@settings(deadline=None)
+@given(
+    st.ip_addresses(),
+    st.one_of(st.none(), st.from_regex(r"[a-z_][a-z0-9_-]{0,15}", fullmatch=True)),
+)
+def test_ssh_finds_the_key_under_the_host_it_connects_to(host_public_key: str, address: Any, user: str | None) -> None:
+    destination = str(address) if user is None else f"{user}@{address}"
+    line = known_hosts_line(destination, host_public_key)
+    found = subprocess.run(
+        ["ssh-keygen", "-F", str(address), "-f", "/dev/stdin"], input=line + "\n", capture_output=True, text=True
+    )
+    assert found.returncode == 0, (line, found.stderr)
+    assert host_public_key.split()[1] in found.stdout
+
