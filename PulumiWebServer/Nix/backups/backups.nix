@@ -23,6 +23,11 @@
 # stops anything, so that a snapshot which can't be restored here is refused with nothing changed.
 # Once it starts replacing data, a file in /var/lib keeps the units from starting, and backups
 # from running, until a restore finishes, even across reboots.
+#
+# The databases which a restore replaces are kept until a restore finishes, each named after the
+# database it was. Restores which fail after replacing them keep only the first which each replaced:
+# the data from before any of them. Each later one replaces only what an earlier one restored, which
+# it drops.
 {
   config,
   lib,
@@ -175,16 +180,21 @@
         as_postgres psql --no-psqlrc --tuples-only --no-align --set=ON_ERROR_STOP=1 "$@"
       }
 
-      # Drops the databases which earlier runs may have left, whose names are $1 followed by the
-      # numbers which those runs added.
-      drop_leftovers() {
-        leftovers=$(psql_value --set=pattern="^$1[0-9]+(_[0-9]+)*$" <<'EOF'
+      # Drops the databases whose names match the regular expression $1.
+      drop_matching() {
+        leftovers=$(psql_value --set=pattern="$1" <<'EOF'
       SELECT datname FROM pg_database WHERE datname ~ :'pattern';
       EOF
         )
         for db in $leftovers; do
           as_postgres dropdb "$db"
         done
+      }
+
+      # Drops the databases which earlier runs may have left, whose names are $1 followed by the
+      # numbers which those runs added.
+      drop_leftovers() {
+        drop_matching "^$1[0-9]+(_[0-9]+)*$"
       }
     ''
     + ''
@@ -204,10 +214,14 @@
 
   runtimeInputs = [pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.util-linux pkgs.systemd pkgs.jq] ++ lib.optional usesPostgres postgres;
 
-  # The names of a restore's new databases, and of the old ones which they replace, from the
-  # restore's $suffix and the database's position.
+  # The names of a restore's new databases, from the restore's $suffix and the database's position;
+  # of the old ones which they replace, from the database's name alone, so that there's only ever one
+  # for each; and of those which they replace when that name is taken, which the restore drops.
   newDatabase = i: "backup_restoring_\${suffix}_${toString i}";
-  oldDatabase = i: "backup_replaced_\${suffix}_${toString i}";
+  oldDatabase = db: "backup_replaced_${db}";
+  discardedDatabase = i: "backup_discarded_\${suffix}_${toString i}";
+  # PostgreSQL truncates longer names, which could then collide.
+  longDatabaseNames = lib.filter (db: lib.stringLength (oldDatabase db) > 63) postgresDatabases;
 
   backupRestic = pkgs.writeShellApplication {
     name = "backup-restic";
@@ -422,8 +436,16 @@
       + lib.optionalString usesPostgres ''
         # The new databases' names come from this run alone, and createdb fails if one is taken.
         # They're made from template0, which nothing adds to, so that they have only what the
-        # dumps have. Any which a killed restore left are dropped.
+        # dumps have. Any which a killed restore left are dropped, as are any which it was about to
+        # drop because they only held what an earlier restore restored.
         drop_leftovers backup_restoring_
+        drop_leftovers backup_discarded_
+        # A database which a restore kept matters only while that restore is unfinished. Without an
+        # unfinished restore, any left is stale, from a restore killed after it finished but before it
+        # dropped it, and older than the data since.
+        if [ -z "$resuming" ]; then
+          drop_matching '^backup_replaced_'
+        fi
         suffix="$(date +%s)_$$"
       ''
       + lib.concatImapStrings (i: db: ''
@@ -462,12 +484,20 @@
       ''
       + lib.optionalString usesPostgres ''
         # The new databases replace the old ones in a single transaction, before any file is
-        # replaced, so that if any old database is still in use, nothing is replaced.
-        if ! as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 ${lib.concatImapStringsSep " " (i: db: "--set=db${toString i}=${db} --set=new${toString i}=\"${newDatabase i}\" --set=old${toString i}=\"${oldDatabase i}\"")
+        # replaced, so that if any old database is still in use, nothing is replaced. An old database
+        # is kept under a name of its own, unless an earlier restore which didn't finish kept one
+        # there already, from before it replaced anything; then this one holds only what that restore
+        # restored, and is dropped once the transaction commits.
+        if ! as_postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 ${lib.concatImapStringsSep " " (i: db: "--set=db${toString i}=${db} --set=new${toString i}=\"${newDatabase i}\" --set=old${toString i}=\"${oldDatabase db}\" --set=discarded${toString i}=\"${discardedDatabase i}\"")
           postgresDatabases} <<'EOF'
         BEGIN;
         ${lib.concatImapStrings (i: _: ''
-            ALTER DATABASE :"db${toString i}" RENAME TO :"old${toString i}";
+            SELECT EXISTS (SELECT FROM pg_database WHERE datname = :'old${toString i}') AS kept${toString i} \gset
+            \if :kept${toString i}
+              ALTER DATABASE :"db${toString i}" RENAME TO :"discarded${toString i}";
+            \else
+              ALTER DATABASE :"db${toString i}" RENAME TO :"old${toString i}";
+            \endif
             ALTER DATABASE :"new${toString i}" RENAME TO :"db${toString i}";
           '')
           postgresDatabases}
@@ -486,6 +516,7 @@
           fail "couldn't replace the databases, so no file was replaced"
         fi
         new_databases=()
+        drop_leftovers backup_discarded_
       ''
       + ''
         for path in "''${paths[@]}"; do
@@ -501,7 +532,7 @@
       ''
       + lib.optionalString usesPostgres ''
         # The old databases, including any which earlier restores replaced but didn't drop.
-        drop_leftovers backup_replaced_
+        drop_matching '^backup_replaced_'
       '';
   };
 in {
@@ -572,6 +603,10 @@ in {
       {
         assertion = inWorkingDirectories == [];
         message = "services.backups.sources: paths overlap ${staging}, ${restoring}, ${unfinishedRestore} or ${metrics}, where backups and restores work: ${toString inWorkingDirectories}";
+      }
+      {
+        assertion = longDatabaseNames == [];
+        message = "services.backups.sources: a restore keeps a replaced database as backup_replaced_<name>, which must fit PostgreSQL's 63 bytes: ${toString longDatabaseNames}";
       }
       {
         assertion = reservedDatabases == [];

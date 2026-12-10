@@ -764,6 +764,27 @@ in
               + "--command=\"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'miniflux' AND query LIKE '%pg_sleep%'\""
           )
 
+          # Restores which fail after replacing the databases, here because a file can't be deleted,
+          # keep only the first set of databases they replaced: the data from before any restore.
+          # Those which later attempts replace are only what an earlier attempt restored.
+          chattr = "${pkgs.e2fsprogs}/bin/chattr"
+          server.succeed(f"{chattr} +i {created_after_backup}")
+          def tables(database: str) -> list[str]:
+              return server.succeed(
+                  f"runuser -u postgres -- psql --tuples-only --no-align --dbname={database} "
+                  + "--command='SELECT tablename FROM pg_tables'"
+              ).split()
+
+          for _ in range(2):
+              refusal = server.fail("restore-backup 2>&1")
+              assert "may be partly replaced" in refusal, refusal
+              left = scratch_databases()
+              assert len(left) == 1 and left[0].startswith("backup_replaced_"), f"a failed restore left {left}"
+          [kept_name] = scratch_databases()
+          kept = tables(kept_name)
+          assert "created_after_backup" in kept, f"the database kept isn't the one from before the restores: {kept}"
+          server.succeed(f"{chattr} -i {created_after_backup}")
+
           # The restore which finishes starts every service.
           server.succeed("restore-backup")
 
@@ -781,6 +802,23 @@ in
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
           # Neither the refused backup after the unfinished restore, nor any restore, is a backup.
           assert backup_time() == last_backup_time, f"the backup time changed to {backup_time()} without a backup"
+
+          # A restore which finished but was killed before dropping the database it kept leaves that
+          # behind, and it's older than the data since. A later restore which fails after replacing
+          # the databases must keep the data from just before itself, not that.
+          server.succeed(f"runuser -u postgres -- createdb {kept_name}")
+          server.succeed(f"runuser -u postgres -- psql --dbname={kept_name} --command='CREATE TABLE stale (x int)'")
+          server.succeed("runuser -u postgres -- psql --dbname=miniflux --command='CREATE TABLE before_second_restore (x int)'")
+          server.succeed(f"{chattr} +i {markers[0]}")
+          refusal = server.fail("restore-backup 2>&1")
+          assert "may be partly replaced" in refusal, refusal
+          assert scratch_databases() == [kept_name], f"the failed restore left {scratch_databases()}"
+          kept = tables(kept_name)
+          assert "before_second_restore" in kept and "stale" not in kept, f"the failed restore kept a database with {kept}"
+          server.succeed(f"{chattr} -i {markers[0]}")
+          server.succeed("restore-backup")
+          wait_for_services()
+          assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
 
       # Creating the admin fails once it exists, which the add-user script must recognise from the
       # error message however Gitea interleaves that with its log lines, which go to the other
