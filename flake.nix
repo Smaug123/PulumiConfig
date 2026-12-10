@@ -26,7 +26,6 @@
                 pkgs.nixos-anywhere
                 pkgs.apacheHttpd
                 pkgs.age
-                pkgs.ssh-to-age
                 pkgs.nixos-rebuild
                 pkgs.gnused
                 pkgs.claude-code
