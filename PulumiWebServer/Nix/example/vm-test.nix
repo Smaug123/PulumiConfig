@@ -917,6 +917,41 @@ in
           assert oauth_credentials() == credentials, f"a failed listing changed Woodpecker's OAuth credentials:\n{output}"
           assert exit_code != 0, f"gitea-add-user succeeded although it couldn't list the applications:\n{output}"
 
+      # gitea-add-user writes the OAuth secret and then the id, and Woodpecker takes the id's presence
+      # to mean both are there. A run which stops between the two must leave no id, so that the next
+      # run makes a new application rather than keep an id which doesn't match the secret. Here a
+      # stand-in for mv fails to put the id in place, after a run found the secret missing.
+      with subtest("gitea-add-user never leaves an OAuth id beside a secret it doesn't match"):
+          oauth_dir = "/preserve/gitea/data"
+          real_mv = server.succeed(f"(PATH={unit_path}; command -v mv)").strip()
+          failing_mv = (
+              "#!/bin/sh\n"
+              + "case \"$*\" in *woodpecker-oauth-id) exit 1 ;; esac\n"
+              + f"exec {real_mv} \"$@\"\n"
+          )
+          server.succeed("mkdir -p /var/lib/nixos-containers/gitea/failing-mv")
+          server.succeed(f"printf %s {shlex.quote(failing_mv)} > /var/lib/nixos-containers/gitea/failing-mv/mv")
+          server.succeed("chmod -R a+rx /var/lib/nixos-containers/gitea/failing-mv")
+          server.succeed(f"rm {oauth_dir}/woodpecker-oauth-secret")
+          run_add_user = "nixos-container run gitea -- runuser -u gitea -- env " + " ".join(shlex.quote(v) for v in unit_env)
+          exit_code, output = server.execute(f"{run_add_user} PATH=/failing-mv:{unit_path} {add_user}")
+          server.succeed("rm -r /var/lib/nixos-containers/gitea/failing-mv")
+          id_left, _ = server.execute(f"test -e {oauth_dir}/woodpecker-oauth-id")
+          assert (exit_code != 0, id_left != 0) == (True, True), (
+              f"after failing to write the id, gitea-add-user exited {exit_code} and "
+              + ("removed" if id_left else "left") + f" the old id:\n{output}"
+          )
+          # The next run makes a whole new pair, and Woodpecker starts with it.
+          server.succeed(f"{run_add_user} {add_user}")
+          client_id = server.succeed(f"cat {oauth_dir}/woodpecker-oauth-id").strip()
+          location = server.wait_until_succeeds(
+              "curl --silent --output /dev/null --write-out '%{redirect_url}' "
+              + "http://127.0.0.1:${toString s.woodpecker-config.port}/authorize",
+              timeout=120,
+          )
+          query = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+          assert query.get("client_id") == [client_id], f"Woodpecker sends people to {location!r}, not to client {client_id}"
+
       # The PureGym server signs in with the member's email address and PIN, and reports how many
       # people are in each gym, as Prometheus asks for it. The stand-in for PureGym's API answers only
       # to those credentials.
