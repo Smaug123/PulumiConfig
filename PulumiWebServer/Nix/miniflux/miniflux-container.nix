@@ -197,9 +197,11 @@ in {
           serviceConfig.Type = "simple";
           path = [config.systemd.package];
           # is-system-running fails when the system is degraded, which still means the boot finished.
+          # The start is only queued, so that Miniflux alone reports whether it started, and this
+          # helper doesn't stay failed after Miniflux recovers.
           script = ''
             systemctl is-system-running --wait >/dev/null || true
-            systemctl start miniflux.service
+            systemctl start --no-block miniflux.service
           '';
         };
         systemd.services.miniflux.serviceConfig.ExecStartPre = let
