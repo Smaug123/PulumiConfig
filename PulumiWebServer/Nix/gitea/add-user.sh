@@ -95,9 +95,11 @@ if [ -n "$WOODPECKER_OAUTH_REDIRECT" ]; then
       CLIENT_SECRET=$(echo "$RESPONSE" | jq -r '.client_secret')
 
       if [ -n "$CLIENT_ID" ] && [ "$CLIENT_ID" != "null" ] && [ -n "$CLIENT_SECRET" ] && [ "$CLIENT_SECRET" != "null" ]; then
-        # Woodpecker's server starts when the id is written, so the secret goes first, and each is
-        # renamed into place so that it's never seen half-written.
-        if write_credential "$OAUTH_SECRET_FILE" "$CLIENT_SECRET" && write_credential "$OAUTH_ID_FILE" "$CLIENT_ID"; then
+        # The id's presence means the pair is complete: Woodpecker's server starts when it's
+        # written. So any old id goes first, then the secret, then the id, each renamed into place so
+        # that it's never seen half-written. A run which stops partway leaves no id, and the next
+        # run makes a new application.
+        if rm -f "$OAUTH_ID_FILE" && write_credential "$OAUTH_SECRET_FILE" "$CLIENT_SECRET" && write_credential "$OAUTH_ID_FILE" "$CLIENT_ID"; then
           echo "Woodpecker OAuth app created with client_id: ${CLIENT_ID}"
         else
           echo "Failed to write the OAuth credentials"
