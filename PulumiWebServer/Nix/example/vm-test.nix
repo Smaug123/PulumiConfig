@@ -546,6 +546,15 @@ in
               server.wait_until_succeeds(f"curl --fail --silent {gitea_api}/version", timeout=300)
               server.wait_until_succeeds(f"curl --fail --silent {miniflux_api}/me", timeout=300)
               server.wait_until_succeeds(f"test -s {woodpecker_db}", timeout=300)
+              # Woodpecker's agent exits if it can't reach the server soon after it starts, as while
+              # the server waits for Gitea's credentials, and systemd starts it again 15 seconds later.
+              # So being active isn't enough: it must have reached the server since that last started.
+              server.wait_until_succeeds(
+                  "started=$(date +%s --date=\"$(systemctl show --property=ActiveEnterTimestamp --value woodpecker-server)\") && "
+                  + f"test \"$({sqlite} {woodpecker_db} \"SELECT COUNT(*) FROM agents WHERE last_contact >= $started\")\" -gt 0",
+                  timeout=300,
+              )
+              server.require_unit_state("woodpecker-agent-docker-agent", "active")
 
           node_exporter = "http://${s.container-host-address.address}:${toString s.prometheus-container.node-exporter-port}/metrics"
           prometheus_api = "http://${s.prometheus-container.containerAddress}:${toString s.prometheus-container.port}/api/v1/query"
