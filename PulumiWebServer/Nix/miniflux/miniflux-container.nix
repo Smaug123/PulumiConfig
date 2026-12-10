@@ -183,6 +183,37 @@ in {
         # Disable DynamicUser so we use the static miniflux user (uid 993) that owns the secrets
         systemd.services.miniflux.serviceConfig.DynamicUser = lib.mkForce false;
 
+        # The host's end of the container's network link comes up only after the container has
+        # booted: the container counts as booted once its boot's jobs have all finished, and only then
+        # does the host configure the link. So Miniflux can't reach PostgreSQL on the host during the
+        # boot, and its start mustn't be one of the boot's jobs, which would then never finish. It's
+        # started once the boot has finished instead, and waits for PostgreSQL to answer, for up to
+        # 30 seconds, before it runs.
+        systemd.services.miniflux.wantedBy = lib.mkForce [];
+        systemd.services.miniflux-after-boot = {
+          description = "Start Miniflux once the container has booted";
+          wantedBy = ["multi-user.target"];
+          # A simple service's start finishes once its process runs, so the boot doesn't wait for it.
+          serviceConfig.Type = "simple";
+          path = [config.systemd.package];
+          # is-system-running fails when the system is degraded, which still means the boot finished.
+          script = ''
+            systemctl is-system-running --wait >/dev/null || true
+            systemctl start miniflux.service
+          '';
+        };
+        systemd.services.miniflux.serviceConfig.ExecStartPre = let
+          waitForDatabase = pkgs.writeShellScript "wait-for-database" ''
+            while ! ${pkgs.postgresql}/bin/pg_isready --quiet --host=${hostAddress} --timeout=3; do
+              if [ "$SECONDS" -ge 30 ]; then
+                echo "PostgreSQL on ${hostAddress} didn't answer within 30 seconds" >&2
+                exit 1
+              fi
+              sleep 1
+            done
+          '';
+        in [waitForDatabase];
+
         # Allow inbound traffic on miniflux port
         networking.firewall.allowedTCPPorts = [cfg.port];
       };
