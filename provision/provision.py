@@ -250,12 +250,31 @@ def ed25519_host_key(host_keys: list[dict[str, Any]]) -> str:
     return path
 
 
-def known_hosts_line(destination: str, public_key: str) -> str:
-    """The known_hosts line which makes SSH to destination, such as root@203.0.113.7, trust exactly
-    public_key, an OpenSSH public key such as `ssh-ed25519 AAAA... comment`."""
-    host = destination.rpartition("@")[2]
+def known_hosts_name(effective: str) -> str:
+    """The name under which SSH looks a host's key up in known_hosts, from its effective configuration
+    for the host, as `ssh -G` prints it: the HostKeyAlias if there is one, or else the HostName, with
+    the port if that isn't 22."""
+    settings = dict(line.split(" ", 1) for line in effective.splitlines() if " " in line)
+    if "hostkeyalias" in settings:
+        return settings["hostkeyalias"]
+    host, port = settings["hostname"], settings.get("port", "22")
+    return host if port == "22" else f"[{host}]:{port}"
+
+
+def known_hosts_line(name: str, public_key: str) -> str:
+    """The known_hosts line which makes SSH trust public_key, an OpenSSH public key such as
+    `ssh-ed25519 AAAA... comment`, for the host it looks up as name."""
     key_type, key = public_key.split()[:2]
-    return f"{host} {key_type} {key}"
+    return f"{name} {key_type} {key}"
+
+
+def pinned_ssh_options(known_hosts: Path) -> list[str]:
+    """Options which make SSH trust only the keys in known_hosts, and connect afresh, so that each
+    connection checks the host's key."""
+    return [
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+    ]
 
 
 # Everything below performs effects.
@@ -394,6 +413,23 @@ def write_host_key(extra: Path, path: str) -> str:
     return public.read_text().strip()
 
 
+def open_directories(extra: Path) -> None:
+    """Makes every directory in the --extra-files tree, which nixos-anywhere copies with their modes
+    onto the new system's root, readable by everyone, whatever the umask made them."""
+    for directory in [extra, *(p for p in extra.rglob("*") if p.is_dir())]:
+        os.chmod(directory, 0o755)
+
+
+def trust_host_key(known_hosts: Path, name: str, public_key: str, replace: bool) -> None:
+    """Adds public_key to known_hosts for the host SSH looks up as name, first removing the keys it
+    had for that host if replace, and leaving every other host's alone."""
+    if replace and known_hosts.exists():
+        run(["ssh-keygen", "-R", name, "-f", str(known_hosts)])
+        known_hosts.with_name(known_hosts.name + ".old").unlink(missing_ok=True)
+    with known_hosts.open("a") as f:
+        f.write(known_hosts_line(name, public_key) + "\n")
+
+
 def realise(build_host: str, drv: str) -> str:
     [out] = run(["ssh", build_host, "nix-store", "--realise", drv]).split()
     return out
@@ -417,7 +453,8 @@ def install(args: argparse.Namespace) -> int:
     key_path, secrets_path = extra_file_path(evaluated["ageKeyFile"]), extra_file_path(evaluated["encryptedSecretsFile"])
     host_key_path = ed25519_host_key(evaluated["hostKeys"])
 
-    ssh_options = ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={args.known_hosts}"]
+    ssh_options = pinned_ssh_options(args.known_hosts)
+    name = known_hosts_name(run(["ssh", "-G", args.host]))
     droplet = parse_metadata(fetch_metadata(args.host, ssh_options))
     if isinstance(droplet, list):
         print("The droplet's metadata isn't as expected:", *droplet, sep="\n  ", file=sys.stderr)
@@ -447,10 +484,15 @@ def install(args: argparse.Namespace) -> int:
         # The new system's host key is made here, so that SSH to it can be authenticated from the
         # first connection, rather than trusting whatever key it offers then.
         host_key = write_host_key(Path(extra), host_key_path)
+        open_directories(Path(extra))
+        # Recorded beside Ubuntu's before the installer runs, so that if it's interrupted after
+        # putting the key in place, the installed system can still be authenticated.
+        trust_host_key(args.known_hosts, name, host_key, replace=False)
         result = subprocess.run(["nixos-anywhere", "--store-paths", disko, toplevel, "--extra-files", extra, args.host])
     if result.returncode != 0:
+        print(f"{args.known_hosts} holds both Ubuntu's host key and the new system's.", file=sys.stderr)
         return result.returncode
-    args.known_hosts.write_text(known_hosts_line(args.host, host_key) + "\n")
+    trust_host_key(args.known_hosts, name, host_key, replace=True)
     try:
         wait_for_ssh(args.host, ssh_options)
     except RuntimeError as e:

@@ -142,8 +142,11 @@ Remove the directory even if the install fails.
 `install` made the new system's host key, and recorded it in `FLAKE/NEW/known_hosts`, so connect with that file rather than trusting whatever key the droplet offers:
 
 ```sh
-ssh -o UserKnownHostsFile=FLAKE/NEW/known_hosts -o StrictHostKeyChecking=yes root@IP
+git -C FLAKE add NEW/known_hosts
+ssh -o UserKnownHostsFile=FLAKE/NEW/known_hosts -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes root@IP
 ```
+
+The `git add` stages the new key in place of Ubuntu's, which step 2 staged.
 
 ## 4. Replacement only: stop the old server, and take its last backup
 
@@ -249,7 +252,7 @@ Your SSH client still has the old server's host key for `DOMAIN`. Replace it wit
 
 ```sh
 ssh-keygen -R DOMAIN
-sed "s/^[^ ]*/DOMAIN/" FLAKE/NEW/known_hosts >> ~/.ssh/known_hosts
+ssh-keygen -F IP -f FLAKE/NEW/known_hosts | grep -v '^#' | sed "s/^[^ ]*/DOMAIN/" >> ~/.ssh/known_hosts
 ssh root@DOMAIN true
 ```
 
