@@ -220,6 +220,7 @@ in
     assert lib.assertMsg (missingBackupSources == []) "services whose data the example should back up, but doesn't: ${toString missingBackupSources}";
     assert lib.assertMsg (unbackedMounts == []) "writable bind mounts which nothing backs up: ${toString unbackedMounts}";
     assert lib.assertMsg (productionCerts == []) "certificates which don't come from Let's Encrypt's staging server: ${toString productionCerts}"; ''
+      import itertools
       import json
       import shlex
       import urllib.parse
@@ -240,17 +241,32 @@ in
           for c in containers:
               server.wait_for_unit(f"container@{c}.service")
 
-      # Each container has a range of host UIDs of its own, so that none of its users, root
-      # included, is a user on the host. Its files on disk keep the host's ownership, which an
-      # ID-mapped mount translates, rather than being changed to that range.
+      # Each container has ranges of host UIDs and GIDs of its own, apart from the host's and every
+      # other container's, so that none of its users, root included, is a user on the host or in
+      # another container. Its files on disk keep the host's ownership, which an ID-mapped mount
+      # translates, rather than being changed to that range; and as seen from inside, the store is
+      # still root's, as sudo requires of its plugins, and root can still write its own Nix state.
       with subtest("no container's users are the host's"):
+          ranges: dict[str, list[tuple[int, int, str]]] = {"uid": [(0, 65536, "the host")], "gid": [(0, 65536, "the host")]}
           for c in containers:
               leader = server.succeed(f"machinectl show {c} --property=Leader --value").strip()
-              inside, outside, length = server.succeed(f"cat /proc/{leader}/uid_map").split()[:3]
-              assert inside == "0" and outside != "0", f"{c}'s root is host UID {outside}"
-              assert int(length) <= 65536, f"{c} has {length} UIDs, more than its own range"
+              for kind, kind_ranges in ranges.items():
+                  mapping = [line.split() for line in server.succeed(f"cat /proc/{leader}/{kind}_map").splitlines()]
+                  assert len(mapping) == 1 and mapping[0][0] == "0", f"{c}'s {kind} map is {mapping}"
+                  [[_, outside, length]] = mapping
+                  kind_ranges.append((int(outside), int(outside) + int(length), c))
               owner = server.succeed(f"stat --format=%u /var/lib/nixos-containers/{c}/etc").strip()
               assert owner == "0", f"{c}'s files were given to host UID {owner}"
+              status, output = server.execute(
+                  f"systemd-run --machine={c} --wait --pipe --quiet -- /bin/sh -c "
+                  + "'test ! -e /run/wrappers/bin/sudo || /run/wrappers/bin/sudo -n /run/current-system/sw/bin/true 2>&1'"
+              )
+              assert status == 0, f"sudo in {c} failed: {output}"
+              server.succeed(f"systemd-run --machine={c} --wait --pipe --quiet -- /bin/sh -c 'test -L /nix/var/nix/gcroots/booted-system'")
+          for kind, intervals in ranges.items():
+              ordered = sorted(intervals)
+              for (_, end, first), (start, _, second) in itertools.pairwise(ordered):
+                  assert end <= start, f"{first} and {second} share host {kind}s from {start}"
 
       # systemd can't start a unit whose file it can't use, and refuses a whole systemctl command
       # which names one, so no unit on the host or in any container may have such a file.
