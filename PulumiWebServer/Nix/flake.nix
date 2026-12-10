@@ -1,14 +1,6 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    home-manager = {
-      url = "github:nix-community/home-manager";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    whisper-packages = {
-      url = "github:Smaug123/whisper.cpp/nix-small";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     robocop = {
       url = "github:Smaug123/robocop";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -30,8 +22,6 @@
   outputs = {
     self,
     nixpkgs,
-    home-manager,
-    whisper-packages,
     robocop,
     robocop-dashboard,
     onatrain,
@@ -44,7 +34,6 @@
     in {
       imports = [./server.nix];
       _module.args = {
-        whisper-packages = whisper-packages.packages.${system};
         robocop = robocop.packages.${system}.default;
         robocop-dashboard = robocop-dashboard.packages.${system}.default;
         onatrain = onatrain.packages.${system}.default;
@@ -103,6 +92,5 @@
       .system
       .build
       .toplevel;
-    nix.registry.nixpkgs.flake = nixpkgs;
   };
 }
