@@ -7,7 +7,7 @@
 }: let
   cfg = config.services.miniflux-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.9";
 in {
   options.services.miniflux-container = {
@@ -72,23 +72,8 @@ in {
       ];
     };
 
-    # Create network interface before PostgreSQL starts
-    systemd.services.container-network-miniflux = {
-      description = "Setup miniflux container network";
-      wantedBy = ["multi-user.target"];
-      before = ["postgresql.service" "container@miniflux.service"];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
-      script = ''
-        # Add host address to loopback (idempotent)
-        ${pkgs.iproute2}/bin/ip addr add ${hostAddress}/32 dev lo 2>/dev/null || true
-      '';
-    };
-
-    systemd.services.postgresql.after = ["container-network-miniflux.service"];
-    systemd.services.postgresql.wants = ["container-network-miniflux.service"];
+    # PostgreSQL listens on the host address from boot, before the container's link is up.
+    services.container-host-address.neededBy = ["postgresql.service"];
 
     # Set miniflux's password once PostgreSQL has created its role. The role comes from ensureUsers,
     # which postgresql-setup.service applies after postgresql.service starts, and postgresql.target

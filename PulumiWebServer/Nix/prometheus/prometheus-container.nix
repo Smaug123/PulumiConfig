@@ -6,7 +6,7 @@
 }: let
   cfg = config.services.prometheus-container;
   # Container networking
-  hostAddress = "192.168.100.1";
+  hostAddress = config.services.container-host-address.address;
   # Data directory for Prometheus
   dataDir = "/preserve/prometheus";
   # Written by the domain-expiry service, read by node exporter
@@ -131,6 +131,9 @@ in {
         OnActiveSec = "1min";
       };
     };
+
+    # The exporters listen on the host address from boot, before the container's link is up.
+    services.container-host-address.neededBy = ["prometheus-node-exporter.service" "prometheus-nginx-exporter.service"];
 
     # Node exporter on host
     services.prometheus.exporters.node = {
