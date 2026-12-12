@@ -9,6 +9,7 @@
     ./container-isolation.nix
     ./container-journal.nix
     ./digitalocean/networking.nix
+    ./dmarc/collection.nix
     ./radicale/radicale-container.nix
     ./syncthing/syncthing-container.nix
     ./gitea/gitea-container.nix

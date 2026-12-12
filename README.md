@@ -9,6 +9,7 @@ NixOS modules for a web server, and the tools which provision it and manage its 
 - `provision/provision.py` creates a DigitalOcean droplet and installs a configuration on it with [nixos-anywhere](https://github.com/nix-community/nixos-anywhere).
 - `deploy.sh` deploys a configuration to a running server.
 - `deploy_secrets.py` encrypts a secrets file with age and uploads it to a server.
+- [DMARC collection](PulumiWebServer/Nix/dmarc/README.md) copies a dedicated local Maildir for private offline review.
 - `dns-sync/dns_sync.py` makes the Cloudflare records it manages match those which the configuration's `services.public-dns` declares.
   It leaves other records alone, and stops if one conflicts with a declared record, unless told to adopt it.
 - `docs/restore.md` says how to build a server on a new droplet from the backup: to rehearse a restore, to move the server, or to recover it.
