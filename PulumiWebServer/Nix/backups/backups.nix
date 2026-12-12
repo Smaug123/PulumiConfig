@@ -390,17 +390,34 @@
         }
 
         systemctl stop backup-data.timer
-        while systemctl is-active --quiet backup-data.service; do sleep 1; done
+        # A backup already running may have captured the data before the latest writes and started
+        # the units again, and starting the backup while it runs would only wait for it, not take
+        # another. A oneshot service is activating while it runs, which systemctl is-active doesn't
+        # count, and one which the timer started may still be queued.
+        waiting=""
+        while [ -n "$(systemctl list-jobs --no-legend backup-data.service)" ] \
+          || [ "$(systemctl show --property=ActiveState --value backup-data.service)" = activating ]; do
+          if [ -z "$waiting" ]; then
+            echo "waiting for the backup already running to finish" >&2
+            waiting=1
+          fi
+          sleep 1
+        done
 
         if [ ''${#units[@]} -gt 0 ]; then
           systemctl stop "''${units[@]}"
         fi
         check_stopped
 
+        before=$(systemctl show --property=InvocationID --value backup-data.service)
         if ! systemctl start backup-data.service; then
           fail "the backup failed; see journalctl --unit=backup-data.service"
         fi
-        snapshot=$(jq --raw-output .snapshot ${lastSnapshot})
+        after=$(systemctl show --property=InvocationID --value backup-data.service)
+        if [ "$after" = "$before" ]; then
+          fail "the backup which finished was one already running, not a new one"
+        fi
+        snapshot=$(jq --raw-output --arg invocation "$after" 'select(.invocation == $invocation) | .snapshot' ${lastSnapshot})
         if [ -z "$snapshot" ]; then
           fail "the backup didn't record its snapshot"
         fi
