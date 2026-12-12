@@ -151,7 +151,18 @@ in
       virtualisation.writableStore = false;
       # A store image comes without the Nix database, which the containers module bind-mounts into
       # each container, and which a server always has.
-      systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -"];
+      systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -" "d /preserve/masked-check 0755 root root -"];
+
+      # Data which the backup covers, written by a unit which the configuration masks, so that
+      # nothing may start it: a restore must leave it stopped.
+      services.backups.sources.masked-check = {
+        paths = ["/preserve/masked-check"];
+        units = ["masked-check.service"];
+      };
+      systemd.services.masked-check = {
+        enable = false;
+        serviceConfig.ExecStart = "${pkgs.coreutils}/bin/true";
+      };
 
       # One NIC, on the test network, with the droplet's public MAC, standing in for its public
       # interface. It's attached with QEMU's own flags rather than through virtualisation.vlans or
@@ -831,8 +842,12 @@ in
           assert "created_after_backup" in kept, f"the database kept isn't the one from before the restores: {kept}"
           server.succeed(f"{chattr} -i {created_after_backup}")
 
-          # The restore which finishes starts every service.
+          # The restore which finishes starts every service, apart from any which the configuration
+          # masks.
           server.succeed("restore-backup")
+          load_state = server.succeed("systemctl show --property=LoadState --value masked-check").strip()
+          assert load_state == "masked", f"masked-check is {load_state}, so this doesn't test a masked unit"
+          server.require_unit_state("masked-check", "inactive")
 
           wait_for_services()
           assert gitea_user_exists(), "Gitea's user wasn't restored"
