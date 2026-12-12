@@ -63,6 +63,20 @@
       modules = [self.nixosModules.default ./example/configuration.nix];
     };
 
+    # The example at each stage before it goes live, which must admit only SSH and start nothing it
+    # mustn't, and a new server going live.
+    checks.x86_64-linux.deployment-stages-vm = import ./example/stage-vm-test.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      modules = [self.nixosModules.default ./example/configuration.nix];
+    };
+
+    # What each deployment stage fences, in the example's configuration. CI evaluates it rather than
+    # building it.
+    checks.x86_64-linux.deployment-stages = import ./example/stages-check.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      example = self.nixosConfigurations.example;
+    };
+
     # A server whose only service is Prometheus, so that nothing else puts the containers' host
     # address on the host before its exporters start.
     checks.x86_64-linux.prometheus-alone-vm = import ./example/prometheus-alone-vm-test.nix {

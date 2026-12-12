@@ -48,6 +48,10 @@ in {
     # A store image comes without the Nix database, which the containers module bind-mounts into
     # each container, and which a server always has.
     systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -"];
+    # This would load the image's paths into that database, but it fails on a read-only store,
+    # unable to create /nix/store/.links. Every unit started afterwards retries it, as sysinit.target
+    # wants it, so a switch-to-configuration would report it failed.
+    systemd.services.register-nix-paths.enable = false;
 
     # One NIC, on the test network, with the droplet's public MAC, standing in for its public
     # interface. It's attached with QEMU's own flags rather than through virtualisation.vlans or
