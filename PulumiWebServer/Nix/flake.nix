@@ -100,6 +100,7 @@
                 units = ["files.service"];
               };
             };
+            services.deployment.stage = "live";
             boot.loader.grub.enable = false;
             fileSystems."/" = {
               device = "/dev/vda";
