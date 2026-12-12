@@ -67,6 +67,7 @@ in {
 
   services.json-secrets.enable = true;
   services.backups.enable = true;
+  services.deployment.stage = "live";
 
   services.public-dns.enable = true;
   services.public-dns.zone = userConfig.domain;
