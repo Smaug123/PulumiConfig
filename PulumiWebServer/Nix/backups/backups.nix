@@ -466,7 +466,7 @@
         fi
 
         # After a restore which didn't finish, no unit is running, but all of them should be once
-        # this one has.
+        # this one has, apart from any which are masked.
         resuming=""
         if [ -e ${unfinishedRestore} ]; then
           resuming=1
@@ -555,8 +555,15 @@
       postgresDatabases
       + ''
         stop_units
+        # A masked unit is one which the configuration says mustn't run, as a rehearsal masks those
+        # which would act elsewhere, so it isn't started even then.
         if [ -n "$resuming" ]; then
-          running=("''${units[@]}")
+          running=()
+          for unit in "''${units[@]}"; do
+            if [ "$(systemctl show --property=LoadState --value "$unit")" != masked ]; then
+              running+=("$unit")
+            fi
+          done
         fi
         # Something may have been mounted, or a path replaced by a symlink, since the checks before.
         check_paths
