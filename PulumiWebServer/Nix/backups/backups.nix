@@ -24,6 +24,11 @@
 # Once it starts replacing data, a file in /var/lib keeps the units from starting, and backups
 # from running, until a restore finishes, even across reboots.
 #
+# `final-backup` takes the last backup of a server which is about to be replaced. It stops the
+# backup timer, waits for any backup already running to finish, stops the sources' units, takes a
+# backup of its own and prints the ID of its snapshot, leaving the units stopped so that nothing
+# changes after it.
+#
 # The databases which a restore replaces are kept until a restore finishes, each named after the
 # database it was. Restores which fail after replacing them keep only the first which each replaced:
 # the data from before any of them. Each later one replaces only what an earlier one restored, which
@@ -57,6 +62,8 @@
   unfinishedRestore = "/var/lib/backup-restore-unfinished";
   # Node exporter's textfile collector reads the metrics here.
   metrics = "/var/lib/backup-metrics";
+  # The invocation ID of the newest backup which finished without error, and its snapshot's ID.
+  lastSnapshot = "/run/backup-last-snapshot";
 
   overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
   # Restoring empties each path, so no path may contain another, appear twice, or contain or lie in
@@ -244,6 +251,12 @@
           fail "a restore didn't finish, so the data may be partly replaced; run restore-backup"
         fi
 
+        # final-backup knows the run which it started by the ID which systemd gives it.
+        invocation=''${INVOCATION_ID:-}
+        if [ -z "$invocation" ]; then
+          fail "run the backup with systemctl start backup-data.service"
+        fi
+
         # The repository is never created here, so that one which has gone missing isn't replaced
         # by an empty one.
         if ! restic cat config --no-lock > /dev/null; then
@@ -327,6 +340,12 @@
           fail "restic reported no snapshot"
         fi
         restic tag --add complete "$snapshot"
+        # Tagging a snapshot gives it a new ID, and restic records the old one as its original.
+        complete=$(restic snapshots --json --tag ${cfg.tag},complete | jq --raw-output --arg original "$snapshot" '
+          [.[] | select(.original == $original) | .id] | if length == 1 then .[0] else empty end')
+        if [ -z "$complete" ]; then
+          fail "can't find snapshot $snapshot once tagged complete"
+        fi
 
         # Only this job's snapshots are pruned. Complete and incomplete ones are kept separately, so
         # that incomplete ones can't count towards keeping a day, week or month.
@@ -343,6 +362,53 @@
         # Node exporter runs as another user.
         chmod 0644 ${metrics}/backups.prom.new
         mv ${metrics}/backups.prom.new ${metrics}/backups.prom
+
+        jq --null-input --arg invocation "$invocation" --arg snapshot "$complete" '{$invocation, $snapshot}' \
+          > ${lastSnapshot}.new
+        mv ${lastSnapshot}.new ${lastSnapshot}
+      '';
+  };
+
+  finalBackup = pkgs.writeShellApplication {
+    name = "final-backup";
+    runtimeInputs = [pkgs.coreutils pkgs.systemd pkgs.jq];
+    text =
+      failFunction
+      + ''
+        if [ $# -gt 0 ]; then
+          fail "usage: final-backup"
+        fi
+        units=(${lib.escapeShellArgs units})
+
+        check_stopped() {
+          for unit in "''${units[@]}"; do
+            state=$(systemctl show --property=ActiveState --value "$unit")
+            if [ "$state" != inactive ] && [ "$state" != failed ]; then
+              fail "$unit is $state"
+            fi
+          done
+        }
+
+        systemctl stop backup-data.timer
+        while systemctl is-active --quiet backup-data.service; do sleep 1; done
+
+        if [ ''${#units[@]} -gt 0 ]; then
+          systemctl stop "''${units[@]}"
+        fi
+        check_stopped
+
+        if ! systemctl start backup-data.service; then
+          fail "the backup failed; see journalctl --unit=backup-data.service"
+        fi
+        snapshot=$(jq --raw-output .snapshot ${lastSnapshot})
+        if [ -z "$snapshot" ]; then
+          fail "the backup didn't record its snapshot"
+        fi
+        check_stopped
+
+        echo "The units are stopped, and the snapshot printed below has their data. To go back," \
+          "run: systemctl start backup-data.timer ${toString units}" >&2
+        echo "$snapshot"
       '';
   };
 
@@ -653,6 +719,6 @@ in {
     systemd.tmpfiles.rules = ["d ${metrics} 0755 root root -"];
     services.prometheus.exporters.node.extraFlags = ["--collector.textfile.directory=${metrics}"];
 
-    environment.systemPackages = [restore backupRestic];
+    environment.systemPackages = [restore backupRestic finalBackup];
   };
 }
