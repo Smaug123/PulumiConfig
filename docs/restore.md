@@ -150,28 +150,22 @@ The `git add` stages the new key in place of Ubuntu's, which step 2 staged.
 
 ## 4. Replacement only: stop the old server, and take its last backup
 
-On your own machine, list the units which the backup covers:
+On your own machine, list the units which the backup covers, which you'd start again to go back:
 
 ```sh
 nix eval --raw FLAKE#nixosConfigurations.default.config.services.backups.sources \
   --apply 's: toString (builtins.concatMap (x: x.units) (builtins.attrValues s))'
 ```
 
-On the old server, stop the backup timer, and wait for any backup already running to finish. A running backup would start the units again when it finishes.
+On the old server, run `final-backup`. It stops the backup timer, waits for any backup already running to finish, stops the units so that nothing changes after the last backup, and takes that backup. It prints the ID of the backup's snapshot: note it.
 
 ```sh
 ssh OLD
-sudo systemctl stop backup-data.timer
-while systemctl is-active --quiet backup-data.service; do sleep 5; done
+sudo final-backup
 ```
 
-Then stop the units, so that nothing changes after the last backup, and take that backup. It leaves stopped units stopped. Check that every unit is still inactive:
-
-```sh
-sudo systemctl stop UNITS
-sudo systemctl start backup-data.service
-systemctl is-active UNITS
-```
+Don't do this by hand. A backup already running may have captured the data before the latest changes, and `systemctl start backup-data.service` would then only wait for that backup rather than take another. `systemctl is-active` doesn't wait for it either, since a running backup is `activating`, not `active`. `final-backup` waits properly, and checks that the backup it prints is a new one.
+If it fails, the units may be stopped. Run it again once you've fixed the cause.
 
 Don't reboot or deploy to the old server from now on: either would start them again.
 From now until step 7b, the old server's services are down, though its website still serves.
@@ -185,7 +179,7 @@ On the new machine, list the complete snapshots. The tag is `services.backups.ta
 backup-restic snapshots --tag server-data,complete
 ```
 
-Choose the newest snapshot whose host is the server's hostname; it's normally the last line. For a replacement, check its time matches step 4's backup. Restore it:
+For a replacement, choose the snapshot which `final-backup` printed in step 4; an earlier one misses what changed since. Otherwise choose the newest snapshot whose host is the server's hostname; it's normally the last line. Restore it:
 
 ```sh
 restore-backup ID

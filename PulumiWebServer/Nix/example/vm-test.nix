@@ -866,6 +866,62 @@ in
           wait_for_services()
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
 
+      # Before the server is replaced, final-backup stops the services and backs up their data for
+      # the last time. A scheduled backup which has captured the data and started the services again
+      # may still be running, and misses what's written since. final-backup must wait for it, and
+      # then take a backup of its own rather than join it.
+      with subtest("final-backup has what was written while a backup was already running"):
+          wait_for_services()
+          # The backup is held once it has captured the data and started the services again, which
+          # gives Gitea's unit a new run.
+          hold = (
+              "set -e\n"
+              + "before=$(systemctl show --property=InvocationID --value container@gitea)\n"
+              + "systemctl start --no-block backup-data.service\n"
+              + "until [ \"$(systemctl show --property=InvocationID --value container@gitea)\" != \"$before\" ]; do sleep 0.1; done\n"
+              + "systemctl kill --signal=SIGSTOP backup-data.service\n"
+          )
+          server.succeed(f"timeout 300 sh -c {shlex.quote(hold)}")
+          state = server.succeed("systemctl show --property=ActiveState --value backup-data.service").strip()
+          assert state == "activating", f"the backup finished before it could be held: it's {state}"
+          # Systemd goes on starting the services while the backup is held.
+          wait_for_services()
+          written_during_backup = "/preserve/radicale/data/written-during-backup"
+          server.succeed(f"echo written-during-backup > {written_during_backup}")
+
+          server.succeed(
+              "systemd-run --unit=final-backup-check --service-type=oneshot --remain-after-exit --no-block "
+              + "sh -c \"$(command -v final-backup) > /tmp/final-backup.out 2> /tmp/final-backup.err\""
+          )
+          # It must wait for the backup which is held, rather than stop the services.
+          server.wait_until_succeeds(
+              "grep -q 'waiting for the backup' /tmp/final-backup.err || ! systemctl is-active --quiet container@gitea",
+              timeout=120,
+          )
+          stopped_early = [unit for unit in units if server.execute(f"systemctl is-active --quiet {unit}")[0] != 0]
+          server.succeed("systemctl kill --signal=SIGCONT backup-data.service")
+          server.wait_until_succeeds(
+              "systemctl show --property=ActiveState --value final-backup-check | grep -qxE 'active|failed'",
+              timeout=600,
+          )
+          result = server.succeed("systemctl show --property=Result --value final-backup-check").strip()
+          assert result == "success", f"final-backup failed: {server.succeed('cat /tmp/final-backup.err')}"
+          snapshot = server.succeed("cat /tmp/final-backup.out").strip()
+          status, contents = server.execute(f"{restic} dump {snapshot} /var/lib/backup-staging/files{written_during_backup}")
+          assert (status, contents.strip()) == (0, "written-during-backup"), (
+              f"final-backup's snapshot {snapshot} lacks what was written while a backup was running: {contents!r}"
+          )
+          assert stopped_early == [], f"final-backup stopped {stopped_early} while a backup was running"
+          [tags] = [s["tags"] for s in json.loads(server.succeed(f"{restic} snapshots --json {snapshot}"))]
+          assert "complete" in tags, f"final-backup printed snapshot {snapshot}, which isn't complete: {tags}"
+          for unit in units:
+              state = server.succeed(f"systemctl show --property=ActiveState --value {unit}").strip()
+              assert state in ("inactive", "failed"), f"{unit} is {state} after final-backup"
+
+          server.succeed(f"rm {written_during_backup}")
+          server.succeed(f"systemctl start {' '.join(units)}")
+          wait_for_services()
+
       # Creating the admin fails once it exists, which the add-user script must recognise from the
       # error message however Gitea interleaves that with its log lines, which go to the other
       # stream. A stand-in for Gitea writes them in each order. The admin's password already works, so
