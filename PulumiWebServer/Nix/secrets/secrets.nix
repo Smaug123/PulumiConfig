@@ -40,6 +40,9 @@
     ++ lib.optionals config.services.grafana-container.enable [
       "container@grafana.service"
     ];
+  # systemd refuses any job but stop for a masked unit, even a try-restart which would do nothing,
+  # so the consumers which a configuration masks, as a rehearsal does, aren't restarted.
+  restartable = lib.filter (unit: config.systemd.services.${lib.removeSuffix ".service" unit}.enable) consumers;
 in {
   options.services.json-secrets = {
     enable = lib.mkEnableOption "JSON-based secrets management";
@@ -83,7 +86,7 @@ in {
         ];
         # Without --no-block this would wait for the consumers, which wait for this unit to start.
         # systemctl fails when it's given no units, as on a server which only backs up.
-        ExecStartPost = lib.mkIf (consumers != []) "${pkgs.systemd}/bin/systemctl --no-block try-restart ${lib.escapeShellArgs consumers}";
+        ExecStartPost = lib.mkIf (restartable != []) "${pkgs.systemd}/bin/systemctl --no-block try-restart ${lib.escapeShellArgs restartable}";
       };
     };
 

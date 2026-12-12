@@ -64,6 +64,9 @@ in {
     networking.firewall.allowedTCPPorts = [syncPort];
     networking.firewall.allowedUDPPorts = [syncPort discoveryPort];
 
+    # It would sync with your devices under the server's identity.
+    services.deployment.externalUnits = ["container@syncthing.service"];
+
     services.backups.sources.syncthing = {
       paths = [filesystem_folder];
       units = ["container@syncthing.service"];

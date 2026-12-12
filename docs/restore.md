@@ -23,19 +23,20 @@ Everything else comes from the configuration, or starts afresh: the website, cer
 ## Why the steps are as they are
 
 - **Restore a snapshot by its ID.** `restore-backup` with no argument restores the newest snapshot from a host with this machine's hostname. A rehearsal has its own hostname, so it would find nothing.
-- **The new machine mustn't back up before it's restored.** Its backup would go into the real repository: from a rehearsal, as noise; from a new server, as a snapshot of empty data under the server's hostname. So its configuration doesn't start the backup timer.
-- **A new machine doesn't ask Let's Encrypt for real certificates until DNS points at it.** Before then every attempt fails, and repeated failures hit Let's Encrypt's rate limits. So its configuration uses staging certificates until it goes live.
-- **A new machine serves nothing publicly until it goes live.** Once restored, it holds the real data, perhaps with accounts or tokens which were revoked after the backup. So its firewall admits only SSH.
+- **A new machine's configuration says it isn't live.** `services.deployment.stage` is `pre-live` for a replacement or a disaster until it goes live, and `rehearsal` for a rehearsal. The modules fence it accordingly (see `PulumiWebServer/Nix/deployment/deployment.nix`), for the reasons below.
+- **A new machine mustn't back up.** Its backup would go into the real repository: from a rehearsal, as noise; from a new server, as a snapshot of empty data under the server's hostname. So until it's live, its backup and the backup's timer are masked.
+- **A new machine doesn't ask Let's Encrypt for real certificates until DNS points at it.** Before then every attempt fails, and repeated failures hit Let's Encrypt's rate limits. So it uses staging certificates until it goes live.
+- **A new machine serves nothing publicly until it goes live.** Once restored, it holds the real data, perhaps with accounts or tokens which were revoked after the backup. So it admits only SSH: its firewall opens only SSH's ports, and it forwards no port to a container. (Forwarded packets never meet the firewall's rules for the host, so closing the firewall alone wouldn't close Syncthing's ports.)
 - **A new machine's Gitea doesn't mirror until it goes live.** A push mirror could push a snapshot's older state over newer commits elsewhere. In a disaster, the mirror may hold the only copy of those commits.
-- **A rehearsal mustn't change anything elsewhere.** It has the real server's data and credentials, so its configuration also keeps these from starting:
+- **A rehearsal mustn't change anything elsewhere.** It has the real server's data and credentials, so it masks the units which would act elsewhere, and nothing can start them, not even a restore:
   - Syncthing, which would sync with your real devices under the server's identity;
   - Woodpecker's agent, which could run scheduled pipelines with the real secrets;
-  - any other service of yours which acts on an external account, such as the PureGym client.
+  - PureGym's and Robocop's containers, which use your accounts with PureGym, OpenAI and GitHub.
 
-  Services which only read public data, such as Miniflux fetching its feeds, can run.
-- **Systemd masks don't fence anything here.** `systemctl mask --runtime` puts its mask in `/run/systemd/system`. NixOS installs units in `/etc/systemd/system`, which takes precedence. So the fences are in the configuration.
+  Its Gitea also sends no mail and delivers webhooks only to itself. Any other service of yours which acts on an external account must add its units to `services.deployment.externalUnits`. Services which only read public data, such as Miniflux fetching its feeds, can run.
+- **Mask in the configuration, not by hand.** `systemctl mask --runtime` puts its mask in `/run/systemd/system`. NixOS installs units in `/etc/systemd/system`, which takes precedence, so a runtime mask fences nothing.
 - **The restore starts again only the units which were running before it.** A unit which never started, or which had failed, stays stopped, so check every unit afterwards.
-- **A restore which stopped partway is different.** If `restore-backup` fails after it has begun replacing data, running it again starts every unit it covers, including Syncthing. In a rehearsal, don't run it again: delete the droplet and start afresh.
+- **A restore which stopped partway is different.** If `restore-backup` fails after it has begun replacing data, running it again starts every unit it covers, whether or not it was running before, apart from those which are masked.
 - **Only one server may run Syncthing with the server's identity, or back up under its hostname.** In a replacement, the old server's services stop before the restore, and it's powered off once the new one is live. Before you ever power the old one on again, power off the new one.
 
 In the commands below, replace the capitalised placeholders:
@@ -52,7 +53,9 @@ In `FLAKE`, add `nixosConfigurations.NEW`.
 It is the server's configuration with three changes:
 - the disk layout of `nixosModules.digitalocean-disk`;
 - networking from `NEW/droplet.json`;
-- the fences above.
+- its stage.
+
+`services.deployment.stage` has no default, so set it in each machine's own module, not in the configuration they share: `"live"` in `default`'s, beside its hardware and networking, and as below in `NEW`'s.
 
 `PulumiWebServer/Nix/example/configuration.nix` shows the disk and networking parts. Keep whatever else `default` has, apart from its hardware and networking:
 
@@ -83,20 +86,15 @@ in {
 
   # Until this server goes live (step 7b): no backups, only staging certificates, only SSH
   # from outside, and no mirroring.
-  systemd.timers.backup-data.wantedBy = lib.mkForce [];
-  services.nginx-config.staging = lib.mkForce true;
-  networking.firewall.allowedTCPPorts = lib.mkForce [22];
-  networking.firewall.allowedUDPPorts = lib.mkForce [];
-  containers.gitea.config.services.gitea.settings.mirror.ENABLED = false;
+  services.deployment.stage = "pre-live";
 }
 ```
 
-For a **rehearsal**, those lines stay for good. Add a hostname of its own, and the rehearsal's other fences:
+For a **rehearsal**, use the rehearsal's stage instead, and give it a hostname of its own:
 
 ```nix
+  services.deployment.stage = "rehearsal";
   networking.hostName = lib.mkForce "rehearsal";
-  containers.syncthing.autoStart = lib.mkForce false;
-  systemd.services.woodpecker-agent-docker-agent.wantedBy = lib.mkForce [];
 ```
 
 For a **replacement** or a **disaster**, keep the server's hostname, so that once the new server takes backups, they continue the old one's.
@@ -236,7 +234,7 @@ CLOUDFLARE_API_TOKEN=... ./dns-sync/dns_sync.py FLAKE --configuration NEW --appl
 
 `dns-sync` changes one record at a time. If it stops partway, run it again, and it carries on from where it stopped.
 
-In `FLAKE`, rename the old server's `nixosConfigurations.default` to `nixosConfigurations.old`, which you'll need to go back. Make `NEW` the `default`, because `deploy.sh` and `dns-sync` use that. Then delete the "until this server goes live" lines. `services.nginx-config.staging` defaults to true, so check that the configuration now orders real certificates. This should print Let's Encrypt's production URL, `https://acme-v02.api.letsencrypt.org/directory`:
+In `FLAKE`, rename the old server's `nixosConfigurations.default` to `nixosConfigurations.old`, which you'll need to go back. Make `NEW` the `default`, because `deploy.sh` and `dns-sync` use that. Then set its stage to `"live"`. `services.nginx-config.staging` defaults to true, so check that the configuration now orders real certificates. This should print Let's Encrypt's production URL, `https://acme-v02.api.letsencrypt.org/directory`:
 
 ```sh
 nix eval --raw FLAKE#nixosConfigurations.default.config.security.acme.defaults.server
@@ -252,10 +250,11 @@ ssh -o StrictHostKeyChecking=yes -o ControlPath=none root@DOMAIN true
 
 The second line does nothing unless the first found the key. The last connects afresh, rather than through any connection to the old server which is still open.
 
-Wait a minute after `dns-sync` for DNS to change, then deploy. The deploy starts the backup timer, and orders real certificates now that DNS points here:
+Wait a minute after `dns-sync` for DNS to change, then deploy. The deploy starts the backup timer, opens the firewall, forwards Syncthing's ports, and orders real certificates now that DNS points here:
 
 ```sh
 ./deploy.sh FLAKE DOMAIN
+ssh root@DOMAIN systemctl is-active backup-data.timer
 ```
 
 Visitors see the staging certificates until the deploy finishes.

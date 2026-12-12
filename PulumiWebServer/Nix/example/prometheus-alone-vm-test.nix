@@ -20,6 +20,7 @@ in {
     services.nginx-config.website = pkgs.writeTextDir "index.html" "<p>An example site.</p>";
     services.prometheus-container.enable = true;
     services.prometheus-container.domain-expiry-domains = [];
+    services.deployment.stage = "live";
     # Booting the container would put the host address on its link, perhaps before the exporters
     # start; the test starts it only once it has checked them.
     containers.prometheus.autoStart = lib.mkForce false;

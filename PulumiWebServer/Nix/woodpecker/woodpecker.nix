@@ -115,6 +115,9 @@ in {
       units = ["woodpecker-server.service" "woodpecker-agent-docker-agent.service" "woodpecker-credentials.service"];
     };
 
+    # It could run scheduled pipelines with the real secrets.
+    services.deployment.externalUnits = ["woodpecker-agent-docker-agent.service"];
+
     services.woodpecker-agents = {
       agents = {
         docker-agent = {
