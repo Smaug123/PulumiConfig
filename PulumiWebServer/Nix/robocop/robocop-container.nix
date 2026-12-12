@@ -50,6 +50,10 @@ in {
 
     # Secrets are managed by json-secrets and bind-mounted into the container.
 
+    # It polls OpenAI with your key, and reconciles batches with it when it starts, as your GitHub
+    # app.
+    services.deployment.externalUnits = ["container@robocop.service"];
+
     containers.robocop = {
       autoStart = true;
       privateNetwork = true;

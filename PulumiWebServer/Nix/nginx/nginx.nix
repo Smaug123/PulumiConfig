@@ -23,7 +23,11 @@
       staging = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = lib.mdDoc "Whether to use the staging Let's Encrypt instance";
+        description = lib.mdDoc ''
+          Whether to use the staging Let's Encrypt instance. A server which isn't live always does,
+          since until DNS points at it every attempt fails, and repeated failures hit Let's
+          Encrypt's rate limits.
+        '';
       };
       website = lib.mkOption {
         type = lib.types.package;
@@ -37,7 +41,7 @@
     security.acme.defaults.email = config.services.nginx-config.email;
     # Every certificate, including those which the services' virtual hosts ask for.
     security.acme.defaults.server =
-      if config.services.nginx-config.staging
+      if config.services.nginx-config.staging || config.services.deployment.stage != "live"
       then "https://acme-staging-v02.api.letsencrypt.org/directory"
       else "https://acme-v02.api.letsencrypt.org/directory";
 
