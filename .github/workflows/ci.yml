@@ -49,6 +49,8 @@ jobs:
         run: nix eval --raw ./PulumiWebServer/Nix#nixosConfigurations.example.config.system.build.toplevel.drvPath
       - name: Evaluate a server which backs up files but has no PostgreSQL
         run: nix eval --raw ./PulumiWebServer/Nix#checks.x86_64-linux.backups-without-postgres.drvPath
+      - name: Check what each deployment stage fences
+        run: nix eval --raw ./PulumiWebServer/Nix#checks.x86_64-linux.deployment-stages.drvPath
 
   nix-vm-test:
     name: Run the example NixOS configuration in a VM
@@ -68,6 +70,23 @@ jobs:
         run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.example-vm
       - name: Run a server with only Prometheus in a VM
         run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.prometheus-alone-vm
+
+  nix-stage-vm-test:
+    name: Run the example at each deployment stage in VMs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # The installer gives Nix the runner's KVM by default, which the test's VMs need.
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ab0a9732c6464e5bb81efb82a2103c7d98f0946f
+      # The cache is public, so reading it needs no token.
+      - name: Read from the Cachix cache
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: smaug123
+          skipPush: true
+      - name: Run the example at each deployment stage
+        run: nix build --print-build-logs --no-update-lock-file ./PulumiWebServer/Nix#checks.x86_64-linux.deployment-stages-vm
 
   python:
     name: Test the Python tools
@@ -107,7 +126,7 @@ jobs:
         run: cachix push smaug123 ./result
 
   all-required-checks-complete:
-    needs: [check-nix-format, shellcheck, linkcheck, nix-eval, nix-vm-test, python]
+    needs: [check-nix-format, shellcheck, linkcheck, nix-eval, nix-vm-test, nix-stage-vm-test, python]
     # Without always(), this job is skipped when a dependency fails, and GitHub counts a skipped
     # required check as passing. The action fails unless every dependency succeeded.
     if: ${{ always() }}
