@@ -166,9 +166,11 @@ in {
 
     systemd.services.woodpecker-agent-docker-agent = {
       # Wanted rather than required: if Docker's start failed, a requirement would drop the
-      # agent's start for good, whereas the agent retries until it reaches Docker.
+      # agent's start for good, whereas the agent retries until it reaches Docker. Part of it, so
+      # that when Docker stops or restarts, so does the agent, rather than take work it can't run.
       wants = ["woodpecker-docker.service"];
       after = ["woodpecker-docker.service"];
+      partOf = ["woodpecker-docker.service"];
       serviceConfig = {
         LoadCredential = ["agent_secret:${agentSecretFile}"];
         DynamicUser = lib.mkForce false;
@@ -197,6 +199,45 @@ in {
     };
     users.groups.${dockerUser} = {};
 
+    # Nothing else in the configuration may have part of the daemon's range: another user's
+    # subordinate IDs, a second range for the daemon's own user, or a host user or group ID.
+    assertions = let
+      end = subordinateStart + subordinateCount;
+      inRange = from: count: from < end && subordinateStart < from + count;
+      others = lib.filterAttrs (name: _: name != dockerUser) config.users.users;
+      subordinate = lib.concatLists (lib.mapAttrsToList (name: user:
+        map (r: "${name}'s subordinate UIDs from ${toString r.startUid}") (lib.filter (r: inRange r.startUid r.count) user.subUidRanges)
+        ++ map (r: "${name}'s subordinate GIDs from ${toString r.startGid}") (lib.filter (r: inRange r.startGid r.count) user.subGidRanges))
+      others);
+      hostIds =
+        lib.mapAttrsToList (name: user: "user ${name}'s UID ${toString user.uid}") (lib.filterAttrs (_: user: user.uid != null && inRange user.uid 1) config.users.users)
+        ++ lib.mapAttrsToList (name: group: "group ${name}'s GID ${toString group.gid}") (lib.filterAttrs (_: group: group.gid != null && inRange group.gid 1) config.users.groups);
+      own = config.users.users.${dockerUser};
+    in [
+      {
+        assertion = subordinate ++ hostIds == [];
+        message = "woodpecker-config: these share the host IDs ${toString subordinateStart} to ${toString (end - 1)}, which Woodpecker's Docker maps its containers to: ${lib.concatStringsSep "; " (subordinate ++ hostIds)}";
+      }
+      {
+        assertion =
+          own.subUidRanges
+          == [
+            {
+              startUid = subordinateStart;
+              count = subordinateCount;
+            }
+          ]
+          && own.subGidRanges
+          == [
+            {
+              startGid = subordinateStart;
+              count = subordinateCount;
+            }
+          ];
+        message = "woodpecker-config: ${dockerUser} must have exactly one range of subordinate UIDs and one of GIDs, from ${toString subordinateStart}, of ${toString subordinateCount}";
+      }
+    ];
+
     # nixpkgs' rootless Docker runs as a login session's user service; this runs the same daemon as
     # a system service, for a system user.
     systemd.services.woodpecker-docker = {
@@ -212,12 +253,14 @@ in {
         };
       # Refuses to start if anything else in /etc/subuid or /etc/subgid claims part of the range,
       # since the daemon's containers would share those host IDs.
+      # The configuration is checked for the same when it's evaluated (see the assertions); this
+      # catches anything allocated outside it.
       preStart = ''
         for file in /etc/subuid /etc/subgid; do
           ${pkgs.gawk}/bin/awk -F: -v user=${dockerUser} -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
-            $1 == user { own = ($2 == start && $3 == count) }
+            $1 == user { owned++; own = ($2 == start && $3 == count) }
             $1 != user && $2 < start + count && start < $2 + $3 { print FILENAME ": " $0 " shares the range of " user; shared = 1 }
-            END { if (!own) print FILENAME ": no range " start ":" count " for " user; exit (shared || !own) }
+            END { if (owned != 1 || !own) print FILENAME ": " user " needs exactly the range " start ":" count; exit (shared || owned != 1 || !own) }
           ' "$file"
         done
       '';
