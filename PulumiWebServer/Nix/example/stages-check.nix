@@ -13,23 +13,39 @@
   # The units which would act elsewhere, under the server's identity or with its credentials. They're
   # named here rather than taken from the configuration, so that a module which stops declaring one
   # fails the check.
-  externalUnits = ["container@syncthing" "container@puregym" "container@robocop" "woodpecker-agent-docker-agent"];
+  externalUnits = [
+    "container@onatrain"
+    "container@puregym"
+    "container@robocop"
+    "container@syncthing"
+    "woodpecker-agent-docker-agent"
+    "woodpecker-credentials"
+    "woodpecker-server"
+  ];
   stagingServer = "https://acme-staging-v02.api.letsencrypt.org/directory";
+  productionServer = "https://acme-v02.api.letsencrypt.org/directory";
 
-  # What each stage does, of what the stages fence. The example asks for staging certificates, so
-  # it's told not to, to show that a server which isn't live gets them anyway.
-  observe = stage: let
-    c =
-      (example.extendModules {
-        modules = [
+  at = stage: modules:
+    (example.extendModules {
+      modules =
+        [
           {
             services.deployment.stage = lib.mkForce stage;
             services.nginx-config.staging = lib.mkForce false;
           }
-        ];
-      })
-      .config;
+        ]
+        ++ modules;
+    })
+    .config;
+  # The messages of the assertions which fail, which refuse the configuration.
+  refusals = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
+
+  # What each stage does, of what the stages fence. The example asks for staging certificates, so
+  # it's told not to, to show that a server which isn't live gets them anyway.
+  observe = stage: let
+    c = at stage [];
     gitea = c.containers.gitea.config.services.gitea.settings;
+    certificateServers = lib.unique (lib.mapAttrsToList (_: cert: cert.server) c.security.acme.certs);
     fw = c.networking.firewall;
     masked = lib.filter (unit: !c.systemd.services.${unit}.enable) externalUnits;
   in {
@@ -37,7 +53,14 @@
     tcpPorts = lib.sort lib.lessThan (lib.unique fw.allowedTCPPorts);
     udpPorts = lib.unique fw.allowedUDPPorts;
     portRanges = fw.allowedTCPPortRanges ++ fw.allowedUDPPortRanges;
-    stagingCertificates = c.security.acme.defaults.server == stagingServer;
+    # Every certificate's, since one can have a server of its own.
+    stagingCertificates = certificateServers == [stagingServer];
+    productionCertificates = certificateServers == [productionServer];
+    finalBackup = lib.any (p: (p.name or "") == "final-backup") c.environment.systemPackages;
+    # gitea-add-user's credentials restart the server through this.
+    credentialsPath = c.systemd.paths.woodpecker-credentials.enable;
+    # Miniflux's scheduler refreshes feeds, and pushes new entries to the restored integrations.
+    minifluxScheduler = (c.containers.miniflux.config.services.miniflux.config.DISABLE_SCHEDULER_SERVICE or 0) == 0;
     backups = c.systemd.services.backup-data.enable && c.systemd.timers.backup-data.enable;
     inherit masked;
     # Masked units can't be restarted, and systemctl fails if asked to, so the secrets mustn't ask.
@@ -72,7 +95,22 @@
       ok = !o.giteaMirrors;
       what = "${name}'s Gitea mirrors";
     }
+    {
+      ok = !o.finalBackup;
+      what = "${name} has final-backup, which would stop its services and then find the backup masked";
+    }
   ];
+
+  # Settings which would reach past the fences: ports admitted on the public interface, an interface
+  # trusted wholesale, and a certificate with a production server of its own. A server which isn't
+  # live must refuse them; a live one may have them.
+  escapes = {
+    "a port on the public interface" = {networking.firewall.interfaces.public.allowedTCPPorts = [443];};
+    "a trusted public interface" = {networking.firewall.trustedInterfaces = ["public"];};
+    "a certificate with a production server" = {security.acme.certs."my.domain.example.com".server = productionServer;};
+  };
+  unrefused = lib.attrNames (lib.filterAttrs (_: module: refusals (at "pre-live" [module]) == []) escapes);
+  liveRefusals = refusals (at "live" (lib.attrValues escapes));
 
   checks =
     [
@@ -82,8 +120,20 @@
         what = "the live server doesn't admit what it serves: TCP ${toString live.tcpPorts}, NAT ${builtins.toJSON live.natForwards}";
       }
       {
-        ok = !live.stagingCertificates && live.backups && live.giteaMirrors && live.giteaMails;
+        ok = live.productionCertificates && live.backups && live.giteaMirrors && live.giteaMails && live.finalBackup && live.credentialsPath && live.minifluxScheduler;
         what = "the live server is fenced: ${builtins.toJSON live}";
+      }
+      {
+        ok = preLive.credentialsPath && preLive.minifluxScheduler;
+        what = "a pre-live server can't start Woodpecker or refresh feeds once restored";
+      }
+      {
+        ok = unrefused == [];
+        what = "a pre-live server accepts settings which reach past its fences: ${lib.concatStringsSep "; " unrefused}";
+      }
+      {
+        ok = liveRefusals == [];
+        what = "the live server refuses settings it may have: ${lib.concatStringsSep "; " liveRefusals}";
       }
       {
         ok = live.masked == [] && preLive.masked == [];
@@ -100,6 +150,14 @@
       {
         ok = rehearsal.masked == externalUnits;
         what = "a rehearsal leaves units which act elsewhere unmasked: ${toString (lib.subtractLists rehearsal.masked externalUnits)}";
+      }
+      {
+        ok = !rehearsal.credentialsPath;
+        what = "a rehearsal would start Woodpecker's server when gitea-add-user writes its credentials";
+      }
+      {
+        ok = !rehearsal.minifluxScheduler;
+        what = "a rehearsal's Miniflux refreshes feeds, and would push new entries to the restored integrations";
       }
       {
         ok = rehearsal.secretsRestartMasked == [];

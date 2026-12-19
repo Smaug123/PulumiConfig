@@ -39,7 +39,17 @@ in
     testScript = ''
       # Named here rather than taken from the configuration, so that a module which stops declaring
       # one fails the test.
-      external_units = ["container@syncthing.service", "container@puregym.service", "container@robocop.service", "woodpecker-agent-docker-agent.service"]
+      external_units = [
+          "container@onatrain.service",
+          "container@puregym.service",
+          "container@robocop.service",
+          "container@syncthing.service",
+          "woodpecker-agent-docker-agent.service",
+          "woodpecker-credentials.service",
+          "woodpecker-server.service",
+      ]
+      # gitea-add-user's credentials would start Woodpecker's server through this.
+      rehearsal_only = ["woodpecker-credentials.path"]
       backup_units = ["backup-data.service", "backup-data.timer"]
       syncthing = "${nodes.replacement.containers.syncthing.localAddress}"
       ports = [22, 80, 443, 22000]
@@ -81,7 +91,8 @@ in
           rehearsal.wait_for_unit("sshd.service")
           # nginx is listening, so a port the client can't reach is one the firewall drops.
           rehearsal.wait_until_succeeds("nc -z 127.0.0.1 443", timeout=300)
-          assert_unstartable(rehearsal, external_units + backup_units)
+          assert_unstartable(rehearsal, external_units + rehearsal_only + backup_units)
+          rehearsal.fail("command -v final-backup")
           assert dnat_rules(rehearsal) == [], f"the rehearsal forwards ports: {dnat_rules(rehearsal)}"
           found = reachable()
           assert found == only_ssh, f"the client reaches {sorted(found)}"
@@ -95,6 +106,7 @@ in
               state = load_state(replacement, unit)
               assert state == "loaded", f"{unit} is {state}"
           assert_unstartable(replacement, backup_units)
+          replacement.fail("command -v final-backup")
           # nginx and Syncthing are listening, so a port the client can't reach is one the firewall
           # drops or doesn't forward.
           replacement.wait_until_succeeds("nc -z 127.0.0.1 443", timeout=300)
@@ -106,6 +118,7 @@ in
       with subtest("a replacement which goes live opens its ports and backs up"):
           replacement.succeed("/run/current-system/specialisation/live/bin/switch-to-configuration test")
           replacement.wait_for_unit("backup-data.timer")
+          replacement.succeed("command -v final-backup")
           state = load_state(replacement, "backup-data.service")
           assert state == "loaded", f"backup-data.service is {state}"
           assert dnat_rules(replacement) != [], "the live server forwards no ports"
