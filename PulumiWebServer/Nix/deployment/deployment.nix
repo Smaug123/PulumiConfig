@@ -5,6 +5,8 @@
 # tokens which were revoked after the backup, so until it goes live it admits only SSH from outside.
 # That's enforced here for every service: the firewall opens only SSH's ports, and no port is
 # forwarded to a container, since forwarded packets never meet the firewall's rules for the host.
+# Ports opened, or interfaces trusted, on anything but a container's link would escape that, so a
+# configuration with them is refused.
 # The modules fence the rest themselves: a server which isn't live takes no backups, orders only
 # staging certificates, and its Gitea doesn't mirror.
 #
@@ -19,6 +21,14 @@
 }: let
   cfg = config.services.deployment;
   ssh = config.services.openssh;
+  fw = config.networking.firewall;
+  # The host's end of a container's link, on which the containers reach the host's services.
+  containerLink = name: lib.hasPrefix "ve-" name;
+  openOutside = lib.attrNames (lib.filterAttrs (name: rules:
+    !containerLink name
+    && (rules.allowedTCPPorts != [] || rules.allowedUDPPorts != [] || rules.allowedTCPPortRanges != [] || rules.allowedUDPPortRanges != []))
+  fw.interfaces);
+  trustedOutside = lib.filter (name: name != "lo" && !containerLink name) fw.trustedInterfaces;
 in {
   options.services.deployment = {
     stage = lib.mkOption {
@@ -50,6 +60,14 @@ in {
         {
           assertion = config.networking.firewall.enable;
           message = "services.deployment.stage: a server which isn't live must have a firewall, which admits only SSH";
+        }
+        {
+          assertion = openOutside == [];
+          message = "services.deployment.stage: a server which isn't live admits only SSH, but networking.firewall.interfaces opens ports on ${toString openOutside}";
+        }
+        {
+          assertion = trustedOutside == [];
+          message = "services.deployment.stage: a server which isn't live admits only SSH, but networking.firewall.trustedInterfaces trusts ${toString trustedOutside}";
         }
       ];
       networking.firewall.allowedTCPPorts = lib.mkForce (lib.optionals ssh.openFirewall ssh.ports);

@@ -5,6 +5,7 @@
   ...
 }: let
   cfg = config.services.woodpecker-config;
+  stage = config.services.deployment.stage;
   # gitea-add-user writes Woodpecker's OAuth credentials here, in Gitea's data directory, once Gitea
   # has made the application: the secret first, then the id, each renamed into place whole.
   oauthIdFile = "/preserve/gitea/data/woodpecker-oauth-id";
@@ -92,6 +93,8 @@ in {
     # PathChanged= acts on each change, unlike PathExists=, which would also start the server
     # whenever a backup stopped it.
     systemd.paths.woodpecker-credentials = {
+      # A rehearsal's server is masked, so nothing may try to start it.
+      enable = stage != "rehearsal";
       wantedBy = ["paths.target"];
       pathConfig.PathChanged = oauthIdFile;
     };
@@ -116,7 +119,13 @@ in {
     };
 
     # It could run scheduled pipelines with the real secrets.
-    services.deployment.externalUnits = ["woodpecker-agent-docker-agent.service"];
+    # The server runs scheduled pipelines from its cron, which refresh the restored users' tokens
+    # with Gitea, at its public address, and fetch their commits; the credentials unit would start it.
+    services.deployment.externalUnits = [
+      "woodpecker-agent-docker-agent.service"
+      "woodpecker-credentials.service"
+      "woodpecker-server.service"
+    ];
 
     services.woodpecker-agents = {
       agents = {

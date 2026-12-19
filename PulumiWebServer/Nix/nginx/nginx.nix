@@ -2,7 +2,11 @@
   lib,
   config,
   ...
-}: {
+}: let
+  stagingServer = "https://acme-staging-v02.api.letsencrypt.org/directory";
+  # The certificates which would be ordered from a server other than staging.
+  productionCertificates = lib.attrNames (lib.filterAttrs (_: cert: cert.server != stagingServer) config.security.acme.certs);
+in {
   options = {
     services.nginx-config = {
       domain = lib.mkOption {
@@ -42,8 +46,13 @@
     # Every certificate, including those which the services' virtual hosts ask for.
     security.acme.defaults.server =
       if config.services.nginx-config.staging || config.services.deployment.stage != "live"
-      then "https://acme-staging-v02.api.letsencrypt.org/directory"
+      then stagingServer
       else "https://acme-v02.api.letsencrypt.org/directory";
+    # A certificate can name a server of its own, which the default doesn't override.
+    assertions = lib.optional (config.services.deployment.stage != "live") {
+      assertion = productionCertificates == [];
+      message = "services.deployment.stage: a server which isn't live orders only staging certificates, but these name another server: ${toString productionCertificates}";
+    };
 
     networking.firewall.allowedTCPPorts = [
       80 # required for the ACME challenge

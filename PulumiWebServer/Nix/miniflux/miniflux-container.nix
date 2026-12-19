@@ -6,6 +6,7 @@
   ...
 }: let
   cfg = config.services.miniflux-container;
+  stage = config.services.deployment.stage;
   # Container networking
   hostAddress = config.services.container-host-address.address;
   containerAddress = "192.168.100.9";
@@ -152,6 +153,9 @@ in {
           adminCredentialsFile = "/run/secrets/miniflux_admin_password";
           config = {
             LISTEN_ADDR = "0.0.0.0:${toString cfg.port}";
+            # Refreshing feeds pushes new entries to the users' integrations, which in a rehearsal
+            # are the restored, real ones: entries the live server has already sent.
+            DISABLE_SCHEDULER_SERVICE = lib.mkIf (stage == "rehearsal") 1;
           };
         };
 

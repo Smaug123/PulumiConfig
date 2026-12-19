@@ -753,6 +753,8 @@ in {
     systemd.tmpfiles.rules = ["d ${metrics} 0755 root root -"];
     services.prometheus.exporters.node.extraFlags = ["--collector.textfile.directory=${metrics}"];
 
-    environment.systemPackages = [restore backupRestic finalBackup];
+    # final-backup takes the live server's last backup; elsewhere it would stop the services and
+    # then find the backup masked.
+    environment.systemPackages = [restore backupRestic] ++ lib.optional live finalBackup;
   };
 }

@@ -46,6 +46,9 @@ in {
       externalInterface = primaryInterface;
     };
 
+    # It fetches stations as it starts, with your station API key.
+    services.deployment.externalUnits = ["container@onatrain.service"];
+
     containers.onatrain = {
       autoStart = true;
       privateNetwork = true;
