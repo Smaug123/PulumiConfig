@@ -123,6 +123,12 @@ in {
           environment = {
             WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
             WOODPECKER_BACKEND = "docker";
+            # The agent tries the server this many times, this far apart, before it exits. Woodpecker's
+            # default is ten seconds in all, less than the server can take to answer when a deploy starts
+            # them together, which then reported the agent as failed. Only an unreachable or silent
+            # server is retried; any other error still stops the agent at once.
+            WOODPECKER_CONNECT_RETRY_COUNT = "150";
+            WOODPECKER_CONNECT_RETRY_DELAY = "2s";
             WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
           };
         };
