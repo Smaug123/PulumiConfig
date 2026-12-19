@@ -538,8 +538,25 @@ in
               server.succeed(f"cp {file} /tmp/saved && echo intruder:{int(start) + int(count) - 1}:10 >> {file}")
               server.fail("systemctl start woodpecker-docker")
               server.succeed(f"cp /tmp/saved {file}")
+              # A second range of its own, listed first, is refused too: the daemon's range is exactly one.
+              server.succeed(f"(echo {user}:100000:10 && cat /tmp/saved) > {file}")
+              server.fail("systemctl start woodpecker-docker")
+              server.succeed(f"cp /tmp/saved {file}")
           server.succeed("systemctl reset-failed woodpecker-docker")
           server.succeed("systemctl start woodpecker-docker woodpecker-agent-docker-agent")
+
+      # The agent runs its pipelines on its Docker, so when that stops or restarts, so does the
+      # agent, rather than taking work it can't run meanwhile.
+      with subtest("restarting Woodpecker's Docker restarts its agent"):
+          before = server.succeed(f"systemctl show --property=InvocationID --value {agent}").strip()
+          restarted = int(server.succeed("date +%s"))
+          server.succeed("systemctl restart woodpecker-docker")
+          after = server.succeed(f"systemctl show --property=InvocationID --value {agent}").strip()
+          assert after != before, "the agent ran on while its Docker restarted"
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {restarted}",
+              timeout=180,
+          )
 
       # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
       # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and

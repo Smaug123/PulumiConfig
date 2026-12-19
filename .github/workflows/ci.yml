@@ -51,6 +51,8 @@ jobs:
         run: nix eval --raw ./PulumiWebServer/Nix#checks.x86_64-linux.backups-without-postgres.drvPath
       - name: Check what each deployment stage fences
         run: nix eval --raw ./PulumiWebServer/Nix#checks.x86_64-linux.deployment-stages.drvPath
+      - name: Check that configurations sharing Woodpecker's Docker's IDs are refused
+        run: nix eval --raw ./PulumiWebServer/Nix#checks.x86_64-linux.woodpecker-subordinate-ids.drvPath
 
   nix-vm-test:
     name: Run the example NixOS configuration in a VM

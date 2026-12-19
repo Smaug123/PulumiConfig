@@ -84,6 +84,14 @@
       modules = [self.nixosModules.default];
     };
 
+    # Configurations which would share the host IDs of Woodpecker's rootless Docker are refused.
+    # CI evaluates it rather than building it.
+    checks.x86_64-linux.woodpecker-subordinate-ids = import ./example/woodpecker-subordinate-ids.nix {
+      inherit (nixpkgs) lib;
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      example = self.nixosConfigurations.example;
+    };
+
     # A server which backs up files but has no PostgreSQL, which the example doesn't cover. CI
     # evaluates it rather than building it.
     checks.x86_64-linux.backups-without-postgres =
