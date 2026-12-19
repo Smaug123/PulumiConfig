@@ -40,6 +40,7 @@ in
       # Named here rather than taken from the configuration, so that a module which stops declaring
       # one fails the test.
       external_units = [
+          "container@miniflux.service",
           "container@onatrain.service",
           "container@puregym.service",
           "container@robocop.service",

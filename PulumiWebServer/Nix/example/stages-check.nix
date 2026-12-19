@@ -14,6 +14,7 @@
   # named here rather than taken from the configuration, so that a module which stops declaring one
   # fails the check.
   externalUnits = [
+    "container@miniflux"
     "container@onatrain"
     "container@puregym"
     "container@robocop"
@@ -59,15 +60,13 @@
     finalBackup = lib.any (p: (p.name or "") == "final-backup") c.environment.systemPackages;
     # gitea-add-user's credentials restart the server through this.
     credentialsPath = c.systemd.paths.woodpecker-credentials.enable;
-    # Miniflux's scheduler refreshes feeds, and pushes new entries to the restored integrations.
-    minifluxScheduler = (c.containers.miniflux.config.services.miniflux.config.DISABLE_SCHEDULER_SERVICE or 0) == 0;
     backups = c.systemd.services.backup-data.enable && c.systemd.timers.backup-data.enable;
     inherit masked;
     # Masked units can't be restarted, and systemctl fails if asked to, so the secrets mustn't ask.
     secretsRestartMasked = lib.filter (unit: lib.hasInfix "${unit}.service" c.systemd.services.json-secrets.serviceConfig.ExecStartPost) masked;
     giteaMirrors = gitea.mirror.ENABLED or true;
     giteaMails = gitea.mailer.ENABLED;
-    giteaWebhookHosts = gitea.webhook.ALLOWED_HOST_LIST;
+    giteaWebhooks = !(gitea.security.DISABLE_WEBHOOKS or false);
   };
 
   live = observe "live";
@@ -108,6 +107,32 @@
     "a port on the public interface" = {networking.firewall.interfaces.public.allowedTCPPorts = [443];};
     "a trusted public interface" = {networking.firewall.trustedInterfaces = ["public"];};
     "a certificate with a production server" = {security.acme.certs."my.domain.example.com".server = productionServer;};
+    # mkForce at the same priority as the fence's concatenates rather than overriding it.
+    "a forced extra port" = {networking.firewall.allowedTCPPorts = lib.mkForce [443];};
+    "a forced NAT forward" = {
+      networking.nat.forwardPorts = lib.mkForce [
+        {
+          sourcePort = 2222;
+          destination = "192.168.100.3:22";
+          proto = "tcp";
+        }
+      ];
+    };
+    "a DMZ host" = {networking.nat.dmzHost = "192.168.100.3";};
+    "a container's forwarded port" = {
+      containers.gitea.forwardPorts = [
+        {
+          hostPort = 2222;
+          containerPort = 22;
+          protocol = "tcp";
+        }
+      ];
+    };
+    # The fence admits SSH's ports only if SSH opens them itself, so the server would be unreachable.
+    "SSH's port opened by hand" = {
+      services.openssh.openFirewall = false;
+      networking.firewall.allowedTCPPorts = [22];
+    };
   };
   unrefused = lib.attrNames (lib.filterAttrs (_: module: refusals (at "pre-live" [module]) == []) escapes);
   liveRefusals = refusals (at "live" (lib.attrValues escapes));
@@ -120,12 +145,12 @@
         what = "the live server doesn't admit what it serves: TCP ${toString live.tcpPorts}, NAT ${builtins.toJSON live.natForwards}";
       }
       {
-        ok = live.productionCertificates && live.backups && live.giteaMirrors && live.giteaMails && live.finalBackup && live.credentialsPath && live.minifluxScheduler;
+        ok = live.productionCertificates && live.backups && live.giteaMirrors && live.giteaMails && live.giteaWebhooks && live.finalBackup && live.credentialsPath;
         what = "the live server is fenced: ${builtins.toJSON live}";
       }
       {
-        ok = preLive.credentialsPath && preLive.minifluxScheduler;
-        what = "a pre-live server can't start Woodpecker or refresh feeds once restored";
+        ok = preLive.credentialsPath;
+        what = "a pre-live server can't start Woodpecker once restored";
       }
       {
         ok = unrefused == [];
@@ -140,7 +165,7 @@
         what = "units are masked on a server which may go live: live ${toString live.masked}, pre-live ${toString preLive.masked}";
       }
       {
-        ok = preLive.giteaMails && preLive.giteaWebhookHosts == live.giteaWebhookHosts;
+        ok = preLive.giteaMails && preLive.giteaWebhooks;
         what = "a pre-live server's Gitea can't mail or deliver webhooks, which it needs once restored";
       }
     ]
@@ -156,16 +181,14 @@
         what = "a rehearsal would start Woodpecker's server when gitea-add-user writes its credentials";
       }
       {
-        ok = !rehearsal.minifluxScheduler;
-        what = "a rehearsal's Miniflux refreshes feeds, and would push new entries to the restored integrations";
-      }
-      {
         ok = rehearsal.secretsRestartMasked == [];
         what = "a rehearsal's secrets restart masked units: ${toString rehearsal.secretsRestartMasked}";
       }
       {
-        ok = !rehearsal.giteaMails && rehearsal.giteaWebhookHosts == "loopback";
-        what = "a rehearsal's Gitea can mail or deliver webhooks elsewhere: mail ${lib.boolToString rehearsal.giteaMails}, webhooks to ${rehearsal.giteaWebhookHosts}";
+        # Gitea's default egress mode lets webhooks reach any public address, whatever the allow
+        # list says, so they're turned off.
+        ok = !rehearsal.giteaMails && !rehearsal.giteaWebhooks;
+        what = "a rehearsal's Gitea can mail or deliver webhooks elsewhere: mail ${lib.boolToString rehearsal.giteaMails}, webhooks ${lib.boolToString rehearsal.giteaWebhooks}";
       }
     ];
   failures = map (check: check.what) (lib.filter (check: !check.ok) checks);
