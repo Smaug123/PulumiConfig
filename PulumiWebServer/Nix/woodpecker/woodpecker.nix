@@ -119,6 +119,12 @@ in {
       agents = {
         docker-agent = {
           enable = true;
+          # Woodpecker 3.21's agent ignores SIGTERM while it waits between attempts to reach the
+          # server, so with the attempts below, stopping it while the server was down would wait out
+          # systemd's stop timeout. The patch has it stop at once instead.
+          package = pkgs.woodpecker-agent.overrideAttrs (old: {
+            patches = (old.patches or []) ++ [./agent-stops-while-waiting.patch];
+          });
           extraGroups = ["docker"];
           environment = {
             WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
