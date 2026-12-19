@@ -502,6 +502,27 @@ in
           now = server.succeed(f"systemctl show --property=InvocationID --value {agent}").strip()
           assert now == invocation, "the agent gave up waiting for the server, and systemd started it again"
 
+      # While the agent waits for the server, it must still stop promptly when asked, as backups and
+      # deploys ask it to, rather than make systemd wait out its stop timeout and kill it.
+      with subtest("the Woodpecker agent stops promptly while it waits for the server"):
+          agent = "woodpecker-agent-docker-agent"
+          server.succeed(f"systemctl stop {agent} woodpecker-server")
+          server.succeed(f"systemctl start {agent}")
+          server.sleep(15)
+          server.require_unit_state(agent, "active")
+          before = float(server.succeed("date +%s.%N"))
+          server.succeed(f"systemctl stop {agent}")
+          took = float(server.succeed("date +%s.%N")) - before
+          assert took < 20, f"stopping the agent while it waited for the server took {took:.0f} seconds"
+          result = server.succeed(f"systemctl show --property=Result --value {agent}").strip()
+          assert result == "success", f"the agent stopped with result {result}"
+          started = int(server.succeed("date +%s"))
+          server.succeed(f"systemctl start woodpecker-server {agent}")
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -ge {started}",
+              timeout=120,
+          )
+
       # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
       # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
       # Woodpecker must start once gitea-add-user has made them. Here gitea-add-user finds no
