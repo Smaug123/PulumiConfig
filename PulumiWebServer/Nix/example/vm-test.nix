@@ -499,6 +499,10 @@ in
           server.succeed(f"mkdir -p {repo} && printf %s {shlex.quote(workflow)} > {repo}/.woodpecker.yaml && chown -R {user} {repo}")
           as_agent = f"runuser -u {user} -- env DOCKER_HOST={docker_host}"
           server.succeed(f"{as_agent} ${pkgs.docker}/bin/docker load --input ${stepImage}")
+          # Without systemd's driver, rootless Docker has no cgroup driver, so it can't enforce a
+          # step's resource limits; the configuration refuses them for that reason.
+          driver = server.succeed(f"{as_agent} ${pkgs.docker}/bin/docker info --format '{{{{.CgroupDriver}}}}'").strip()
+          assert driver == "none", f"Woodpecker's Docker has cgroup driver {driver}"
           output = server.succeed(
               f"cd {repo} && {as_agent} HOME={repo} ${lib.getExe pkgs.woodpecker-cli} exec --backend-engine docker .woodpecker.yaml 2>&1"
           )
@@ -507,10 +511,13 @@ in
       # If Docker fails to start, the agent must still start once Docker has been put right, rather
       # than its start being dropped as Docker's dependant. Docker itself starts again and again
       # until it succeeds, so the test waits for one failure, rather than for it to stay failed.
+      # Meanwhile the agent mustn't register with the server: it can't keep the ID the server gives
+      # it, so each registration it couldn't follow through would stay behind as an agent.
       with subtest("Woodpecker's agent starts once its Docker recovers from a failed start"):
           home = server.succeed(f"getent passwd {user} | cut -d: -f6").strip()
           data_root = f"{home}/.local/share/docker"
           server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
+          agents_before = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'"))
           server.succeed(f"mv {data_root} {data_root}.aside && touch {data_root}")
           cursor = server.succeed(
               "journalctl --unit=woodpecker-docker --lines=0 --show-cursor --quiet | sed -n 's/^-- cursor: //p'"
@@ -527,23 +534,55 @@ in
               timeout=180,
           )
           server.require_unit_state(agent, "active")
+          agents_after = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'"))
+          assert agents_after == agents_before + 1, (
+              f"the server has {agents_after - agents_before} more agents, where only the running one should be new"
+          )
 
-      # The daemon's range of subordinate IDs is its own: if anything else claims part of it, the
-      # daemon refuses to start, rather than share host IDs with it.
-      with subtest("Woodpecker's Docker refuses a subordinate ID range it would share"):
+      # The daemon's range of host IDs is its own: if anything else claims part of it, the daemon
+      # refuses to start, rather than share host IDs with it.
+      with subtest("Woodpecker's Docker refuses a host ID range it would share"):
           server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
-          for file in ["/etc/subuid", "/etc/subgid"]:
-              [own] = [line for line in server.succeed(f"cat {file}").splitlines() if line.startswith(f"{user}:")]
-              _, start, count = own.split(":")
-              server.succeed(f"cp {file} /tmp/saved && echo intruder:{int(start) + int(count) - 1}:10 >> {file}")
-              server.fail("systemctl start woodpecker-docker")
+          uid = server.succeed(f"id -u {user}").strip()
+          [own] = [line for line in server.succeed("cat /etc/subuid").splitlines() if line.startswith(f"{user}:")]
+          _, start, count = own.split(":")
+          start, count = int(start), int(count)
+          intruding = f"intruder:x:{start + 5}:{start + 5}::/var/empty:/run/current-system/sw/bin/nologin"
+          # Each is a file, and what it becomes; the daemon must refuse to start with any of them.
+          cases = {
+              f"{file}: another's range overlapping the daemon's": (file, f"cat /tmp/saved && echo intruder:{start + count - 1}:10")
+              for file in ["/etc/subuid", "/etc/subgid"]
+          } | {
+              # The daemon's range is exactly one, so a second of its own, listed first, is refused too.
+              f"{file}: a second range for the daemon's user": (file, f"echo {user}:100000:10 && cat /tmp/saved")
+              for file in ["/etc/subuid", "/etc/subgid"]
+          } | {
+              # As is one given by the daemon's numeric UID, which newuidmap accepts as well as its name.
+              f"{file}: a second range for the daemon's numeric UID": (file, f"echo {uid}:100000:10 && cat /tmp/saved")
+              for file in ["/etc/subuid", "/etc/subgid"]
+          } | {
+              # The configuration can't rule these out on its own: NixOS keeps an existing account's ID
+              # even if the configuration asks for another.
+              "/etc/passwd: a host user with an ID in the range": ("/etc/passwd", f"cat /tmp/saved && echo {shlex.quote(intruding)}"),
+              "/etc/group: a host group with an ID in the range": ("/etc/group", f"cat /tmp/saved && echo intruder:x:{start + 5}:"),
+          }
+          # Only the daemon's own check failing counts as its refusal. So systemd's limit on starts in
+          # quick succession is reset before each, as otherwise that limit would refuse the later ones.
+          unrefused = []
+          for name, (file, contents) in cases.items():
+              server.succeed(f"cp {file} /tmp/saved && ({contents}) > {file}")
+              server.succeed("systemctl reset-failed woodpecker-docker")
+              status, _ = server.execute("systemctl start woodpecker-docker")
+              result = server.succeed("systemctl show --property=Result --value woodpecker-docker").strip()
+              # Stopping it also cancels the restart which systemd would otherwise make after a
+              # refusal, which could start it once the file was put back.
+              server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
               server.succeed(f"cp /tmp/saved {file}")
-              # A second range of its own, listed first, is refused too: the daemon's range is exactly one.
-              server.succeed(f"(echo {user}:100000:10 && cat /tmp/saved) > {file}")
-              server.fail("systemctl start woodpecker-docker")
-              server.succeed(f"cp /tmp/saved {file}")
+              if status == 0 or result != "exit-code":
+                  unrefused.append(f"{name} (start exited {status}, result {result})")
           server.succeed("systemctl reset-failed woodpecker-docker")
           server.succeed("systemctl start woodpecker-docker woodpecker-agent-docker-agent")
+          assert not unrefused, f"Woodpecker's Docker's check didn't refuse: {'; '.join(unrefused)}"
 
       # The agent runs its pipelines on its Docker, so when that stops or restarts, so does the
       # agent, rather than taking work it can't run meanwhile.

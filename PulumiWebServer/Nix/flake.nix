@@ -84,9 +84,9 @@
       modules = [self.nixosModules.default];
     };
 
-    # Configurations which would share the host IDs of Woodpecker's rootless Docker are refused.
-    # CI evaluates it rather than building it.
-    checks.x86_64-linux.woodpecker-subordinate-ids = import ./example/woodpecker-subordinate-ids.nix {
+    # Configurations which Woodpecker's rootless Docker can't honour are refused: ones which would
+    # share its host IDs, or set limits it can't enforce. CI evaluates it rather than building it.
+    checks.x86_64-linux.woodpecker-docker-refusals = import ./example/woodpecker-docker-refusals.nix {
       inherit (nixpkgs) lib;
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       example = self.nixosConfigurations.example;
