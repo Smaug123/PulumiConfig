@@ -11,6 +11,7 @@
   containerAddress = "192.168.100.3";
   # Data directory for Gitea
   dataDir = "/preserve/gitea/data";
+  stage = config.services.deployment.stage;
 in {
   options.services.gitea-container = {
     enable = lib.mkEnableOption "Gitea git server (containerised)";
@@ -137,8 +138,11 @@ in {
             path = "${dataDir}/gitea.db";
           };
           settings = {
+            # A rehearsal mustn't reach anyone, so it sends no mail and delivers no webhooks: those
+            # queued in the restored data would otherwise go to the live server's Woodpecker, or
+            # anywhere else they're configured to go.
             mailer = {
-              ENABLED = true;
+              ENABLED = stage != "rehearsal";
               FROM = "gitea@" + cfg.domain;
             };
             server = {
@@ -154,6 +158,16 @@ in {
             };
             webhook = {
               ALLOWED_HOST_LIST = "external,loopback";
+            };
+            # Not ALLOWED_HOST_LIST: in Gitea's default egress mode, a webhook to a public address
+            # passes whatever that says.
+            security = lib.mkIf (stage == "rehearsal") {
+              DISABLE_WEBHOOKS = true;
+            };
+            # Until the server goes live, a push mirror could push a snapshot's older state over
+            # newer commits elsewhere; in a disaster, the mirror may hold the only copy of those.
+            mirror = lib.mkIf (stage != "live") {
+              ENABLED = false;
             };
             "markup.restructuredtext" = {
               ENABLED = true;

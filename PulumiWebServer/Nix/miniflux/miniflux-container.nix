@@ -105,6 +105,10 @@ in {
       wants = ["miniflux-db-password.service"];
     };
 
+    # Refreshing a feed, whether its scheduler or someone does, pushes new entries to the users'
+    # integrations, which in a rehearsal are the restored, real ones. Its database stays on the host.
+    services.deployment.externalUnits = ["container@miniflux.service"];
+
     services.backups.sources.miniflux = {
       postgresDatabases = ["miniflux"];
       units = ["container@miniflux.service"];

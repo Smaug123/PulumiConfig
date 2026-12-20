@@ -15,6 +15,11 @@
 # /run keeps anything else from starting them. Every snapshot is tagged with `tag`, and only one
 # which restic saved without error is also tagged `complete`; only those can be restored.
 #
+# Only the live server backs up (see services.deployment.stage). A new server's backup would go
+# into the real repository: from a rehearsal, as noise; from a server which will replace the live
+# one, perhaps as a snapshot of empty data under the server's hostname. So until a server is live,
+# the backup and its timer are masked, and nothing can start them.
+#
 # A backup which finishes without error, its snapshot pruned and checked, records the moment it
 # captured the data as the metric backup_last_success_timestamp_seconds, in a file which node
 # exporter reads if it runs. Its age is how stale the newest good backup is.
@@ -40,6 +45,7 @@
   ...
 }: let
   cfg = config.services.backups;
+  live = config.services.deployment.stage == "live";
   sources = lib.attrValues cfg.sources;
   paths = lib.concatMap (s: s.paths) sources;
   postgresDatabases = lib.concatMap (s: s.postgresDatabases) sources;
@@ -626,6 +632,8 @@
       '';
   };
 in {
+  imports = [../deployment/deployment.nix];
+
   options.services.backups = {
     enable = lib.mkEnableOption "daily restic backups of the services' data";
 
@@ -719,6 +727,7 @@ in {
           # doesn't find them stopped and leave them so. Being after them doesn't start them.
           after = ["json-secrets.service" "network-online.target"] ++ lib.optional usesPostgres "postgresql.target" ++ units;
           wants = ["json-secrets.service" "network-online.target"] ++ lib.optional usesPostgres "postgresql.target";
+          enable = live;
           # A deploy which changes the backup shouldn't run one.
           restartIfChanged = false;
           serviceConfig = {
@@ -731,6 +740,7 @@ in {
       };
 
     systemd.timers.backup-data = {
+      enable = live;
       wantedBy = ["timers.target"];
       timerConfig = {
         OnCalendar = "daily";
@@ -743,6 +753,8 @@ in {
     systemd.tmpfiles.rules = ["d ${metrics} 0755 root root -"];
     services.prometheus.exporters.node.extraFlags = ["--collector.textfile.directory=${metrics}"];
 
-    environment.systemPackages = [restore backupRestic finalBackup];
+    # final-backup takes the live server's last backup; elsewhere it would stop the services and
+    # then find the backup masked.
+    environment.systemPackages = [restore backupRestic] ++ lib.optional live finalBackup;
   };
 }
