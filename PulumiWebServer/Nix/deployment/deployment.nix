@@ -29,6 +29,15 @@
     && (rules.allowedTCPPorts != [] || rules.allowedUDPPorts != [] || rules.allowedTCPPortRanges != [] || rules.allowedUDPPortRanges != []))
   fw.interfaces);
   trustedOutside = lib.filter (name: name != "lo" && !containerLink name) fw.trustedInterfaces;
+  # What reaches the server from outside, after every definition is merged: another mkForce at the
+  # fence's priority adds to its lists rather than replacing them.
+  sshPorts = lib.optionals ssh.openFirewall ssh.ports;
+  admittedOutside =
+    lib.subtractLists sshPorts fw.allowedTCPPorts
+    ++ fw.allowedUDPPorts
+    ++ map builtins.toJSON (fw.allowedTCPPortRanges ++ fw.allowedUDPPortRanges);
+  nat = config.networking.nat;
+  forwardingContainers = lib.attrNames (lib.filterAttrs (_: c: c.forwardPorts != []) config.containers);
 in {
   options.services.deployment = {
     stage = lib.mkOption {
@@ -66,11 +75,23 @@ in {
           message = "services.deployment.stage: a server which isn't live admits only SSH, but networking.firewall.interfaces opens ports on ${toString openOutside}";
         }
         {
+          assertion = ssh.openFirewall;
+          message = "services.deployment.stage: a server which isn't live admits only the ports which SSH opens itself, so services.openssh.openFirewall must be set, or it couldn't be reached";
+        }
+        {
+          assertion = admittedOutside == [];
+          message = "services.deployment.stage: a server which isn't live admits only SSH, but its firewall also admits ${toString admittedOutside}";
+        }
+        {
+          assertion = nat.forwardPorts == [] && nat.dmzHost == null && forwardingContainers == [];
+          message = "services.deployment.stage: a server which isn't live forwards no port, but networking.nat.forwardPorts, networking.nat.dmzHost or the forwardPorts of ${toString forwardingContainers} forward some";
+        }
+        {
           assertion = trustedOutside == [];
           message = "services.deployment.stage: a server which isn't live admits only SSH, but networking.firewall.trustedInterfaces trusts ${toString trustedOutside}";
         }
       ];
-      networking.firewall.allowedTCPPorts = lib.mkForce (lib.optionals ssh.openFirewall ssh.ports);
+      networking.firewall.allowedTCPPorts = lib.mkForce sshPorts;
       networking.firewall.allowedTCPPortRanges = lib.mkForce [];
       networking.firewall.allowedUDPPorts = lib.mkForce [];
       networking.firewall.allowedUDPPortRanges = lib.mkForce [];
