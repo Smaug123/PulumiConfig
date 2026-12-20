@@ -166,12 +166,18 @@ in {
 
     systemd.services.woodpecker-agent-docker-agent = {
       # Wanted rather than required: if Docker's start failed, a requirement would drop the
-      # agent's start for good, whereas the agent retries until it reaches Docker. Part of it, so
-      # that when Docker stops or restarts, so does the agent, rather than take work it can't run.
+      # agent's start for good, whereas the agent's start fails, and systemd tries it again, until
+      # Docker answers. Part of it, so that when Docker stops or restarts, so does the agent, rather
+      # than take work it can't run.
       wants = ["woodpecker-docker.service"];
       after = ["woodpecker-docker.service"];
       partOf = ["woodpecker-docker.service"];
       serviceConfig = {
+        # The agent registers with the server before it looks for Docker, and if it then can't
+        # reach Docker, it exits leaving that registration behind: it can't keep the ID the server
+        # gave it to use next time, as /etc is read-only to it. So it doesn't start until Docker
+        # answers.
+        ExecStartPre = ["${lib.getExe' pkgs.docker "docker"} version --format {{.Server.Version}}"];
         LoadCredential = ["agent_secret:${agentSecretFile}"];
         DynamicUser = lib.mkForce false;
         User = dockerUser;
@@ -213,6 +219,7 @@ in {
         lib.mapAttrsToList (name: user: "user ${name}'s UID ${toString user.uid}") (lib.filterAttrs (_: user: user.uid != null && inRange user.uid 1) config.users.users)
         ++ lib.mapAttrsToList (name: group: "group ${name}'s GID ${toString group.gid}") (lib.filterAttrs (_: group: group.gid != null && inRange group.gid 1) config.users.groups);
       own = config.users.users.${dockerUser};
+      limits = lib.filter (lib.hasPrefix "WOODPECKER_BACKEND_DOCKER_LIMIT_") (lib.attrNames config.services.woodpecker-agents.agents.docker-agent.environment);
     in [
       {
         assertion = subordinate ++ hostIds == [];
@@ -233,8 +240,15 @@ in {
               startGid = subordinateStart;
               count = subordinateCount;
             }
-          ];
-        message = "woodpecker-config: ${dockerUser} must have exactly one range of subordinate UIDs and one of GIDs, from ${toString subordinateStart}, of ${toString subordinateCount}";
+          ]
+          # NixOS would add automatic ranges besides these.
+          && !own.autoSubUidGidRange;
+        message = "woodpecker-config: ${dockerUser} must have exactly one range of subordinate UIDs and one of GIDs, from ${toString subordinateStart}, of ${toString subordinateCount}, and no automatic ones";
+      }
+      {
+        # See the cgroup driver on the daemon's ExecStart.
+        assertion = limits == [];
+        message = "woodpecker-config: Woodpecker's rootless Docker can't enforce a step's resource limits, so would run steps without them: ${lib.concatStringsSep ", " limits}";
       }
     ];
 
@@ -251,17 +265,26 @@ in {
           XDG_RUNTIME_DIR = dockerRuntimeDir;
           HOME = "/var/lib/woodpecker-docker";
         };
-      # Refuses to start if anything else in /etc/subuid or /etc/subgid claims part of the range,
-      # since the daemon's containers would share those host IDs.
+      # Refuses to start if anything else claims part of the range, since the daemon's containers
+      # would share those host IDs: another range in /etc/subuid or /etc/subgid, where the daemon's
+      # own may be given by its name or its UID, or a host user or group.
       # The configuration is checked for the same when it's evaluated (see the assertions); this
-      # catches anything allocated outside it.
+      # catches anything allocated outside it, and accounts whose IDs NixOS kept from before.
       preStart = ''
+        uid=$(${pkgs.coreutils}/bin/id -u ${dockerUser})
         for file in /etc/subuid /etc/subgid; do
-          ${pkgs.gawk}/bin/awk -F: -v user=${dockerUser} -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
-            $1 == user { owned++; own = ($2 == start && $3 == count) }
-            $1 != user && $2 < start + count && start < $2 + $3 { print FILENAME ": " $0 " shares the range of " user; shared = 1 }
+          ${pkgs.gawk}/bin/awk -F: -v user=${dockerUser} -v uid="$uid" -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
+            { mine = ($1 == user || $1 == uid) }
+            mine { owned++; own = ($2 == start && $3 == count) }
+            !mine && $2 < start + count && start < $2 + $3 { print FILENAME ": " $0 " shares the range of " user; shared = 1 }
             END { if (owned != 1 || !own) print FILENAME ": " user " needs exactly the range " start ":" count; exit (shared || owned != 1 || !own) }
           ' "$file"
+        done
+        for database in passwd group; do
+          ${pkgs.getent}/bin/getent "$database" | ${pkgs.gawk}/bin/awk -F: -v database="$database" -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
+            $3 >= start && $3 < start + count { print database ": " $1 " has the ID " $3 ", in the range of ${dockerUser}"; shared = 1 }
+            END { exit shared }
+          '
         done
       '';
       serviceConfig = {
@@ -270,7 +293,9 @@ in {
         Type = "notify";
         NotifyAccess = "all";
         # systemd's cgroup driver would put containers in a login session's user slice, which a
-        # system service hasn't; cgroupfs puts them beneath this service's own, delegated, cgroup.
+        # system service hasn't. Asking for cgroupfs keeps Docker from choosing systemd's; rootless,
+        # it then has no cgroup driver at all, so its containers stay in this service's cgroup, and
+        # it can't enforce a container's resource limits (see the assertions).
         ExecStart = "${pkgs.docker}/bin/dockerd-rootless --exec-opt native.cgroupdriver=cgroupfs";
         ExecReload = "${pkgs.procps}/bin/kill -s HUP $MAINPID";
         Restart = "always";
