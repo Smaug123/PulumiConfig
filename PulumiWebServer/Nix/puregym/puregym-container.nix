@@ -58,6 +58,9 @@ in {
 
     # Secrets are managed by json-secrets and bind-mounted into the container.
 
+    # It signs in to your PureGym account.
+    services.deployment.externalUnits = ["container@puregym.service"];
+
     containers.puregym = {
       autoStart = true;
       privateNetwork = true;

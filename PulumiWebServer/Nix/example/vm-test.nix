@@ -3,14 +3,14 @@
 # digitalocean-networking module from example/droplet.json, so the test also checks that module.
 #
 # Certificates can't be issued without the internet, so nginx serves the self-signed ones which the
-# ACME module creates while it waits for real ones. The secrets have exactly secrets.json's keys,
-# with made-up values, encrypted in the VM to a key generated there.
+# ACME module creates while it waits for real ones. The secrets are vm-harness.nix's.
 {
   pkgs,
   modules,
 }: let
   lib = pkgs.lib;
-  droplet = lib.importJSON ./droplet.json;
+  harness = import ./vm-harness.nix {inherit pkgs;};
+  inherit (harness) droplet testSecrets;
   serverIPv4 = droplet.public.ipv4.address;
   serverIPv6 = droplet.public.ipv6.address;
   # Every address the droplet description gives the public interface, as `ip` prints it.
@@ -21,36 +21,6 @@
     ["inet ${cidr p.ipv4}"]
     ++ lib.optional (p.anchorIPv4 != null) "inet ${cidr p.anchorIPv4}"
     ++ lib.optional (p.ipv6 != null) "inet6 ${cidr p.ipv6}";
-
-  # secrets.json's values are all "...", which some services refuse, so each key gets a value of a
-  # form most services accept, and the rest get values of the form they need.
-  template = lib.importJSON ../secrets.json;
-  madeUp = service: key:
-    if lib.hasSuffix "email" key
-    then "${service}@example.com"
-    else "${service}-${lib.replaceStrings ["_"] ["-"] key}-placeholder";
-  overrides = {
-    robocop.github_app_id = "1";
-    robocop.target_github_user_id = "1";
-    # Miniflux reads this as an environment file.
-    miniflux.admin_password = "ADMIN_USERNAME=admin\nADMIN_PASSWORD=miniflux-placeholder\n";
-    # A repository on the server's own disk, which needs no credentials.
-    # A restic REST server on the client.
-    backup.repository = "rest:http://${droplet.public.ipv4.gateway}:8000/server";
-    backup.environment = "";
-  };
-  # An override for a key which secrets.json lacks would hide that it's missing.
-  unknownOverrides = lib.concatLists (lib.mapAttrsToList (service: keys:
-    map (key: "${service}.${key}") (lib.filter (key: !(template ? ${service}.${key})) (lib.attrNames keys)))
-  overrides);
-  testSecrets = assert lib.assertMsg (unknownOverrides == []) "overrides for keys which secrets.json lacks: ${toString unknownOverrides}";
-    lib.mapAttrs (service: keys:
-      if service == "_ownership"
-      then keys
-      else lib.mapAttrs (key: _: overrides.${service}.${key} or (madeUp service key)) keys)
-    template;
-
-  secretsJson = pkgs.writeText "secrets.json" (builtins.toJSON testSecrets);
 in
   pkgs.testers.runNixOSTest ({nodes, ...}: let
     cfg = nodes.server;
@@ -137,7 +107,7 @@ in
     name = "example-server";
 
     nodes.server = {lib, ...}: {
-      imports = modules;
+      imports = modules ++ [harness.server];
 
       virtualisation.memorySize = 6144;
 
@@ -145,13 +115,7 @@ in
       services.puregym-container.apiUrl = "http://${droplet.public.ipv4.gateway}:8080/api";
       virtualisation.cores = 4;
       virtualisation.diskSize = 8192;
-      # The containers' user namespaces ID-map the store, which the store shared from the machine
-      # running the test can't be; a store image, as a server's store on its own disk, can.
-      virtualisation.useNixStoreImage = true;
-      virtualisation.writableStore = false;
-      # A store image comes without the Nix database, which the containers module bind-mounts into
-      # each container, and which a server always has.
-      systemd.tmpfiles.rules = ["d /nix/var/nix/db 0755 root root -" "d /preserve/masked-check 0755 root root -"];
+      systemd.tmpfiles.rules = ["d /preserve/masked-check 0755 root root -"];
 
       # Data which the backup covers, written by a unit which the configuration masks, so that
       # nothing may start it: a restore must leave it stopped.
@@ -164,17 +128,6 @@ in
         serviceConfig.ExecStart = "${pkgs.coreutils}/bin/true";
       };
 
-      # One NIC, on the test network, with the droplet's public MAC, standing in for its public
-      # interface. It's attached with QEMU's own flags rather than through virtualisation.vlans or
-      # virtualisation.interfaces, because the test driver would then name it itself, and the
-      # digitalocean-networking module's renaming would go untested. The test driver connects VLAN
-      # 1's switch to $QEMU_VDE_SOCKET_1.
-      virtualisation.vlans = lib.mkForce [];
-      virtualisation.qemu.options = [
-        "-device virtio-net-pci,netdev=public,mac=${droplet.public.mac}"
-        ''-netdev vde,id=public,sock="$QEMU_VDE_SOCKET_1"''
-      ];
-
       # Records which virtual host answered each request and whether nginx got a response from a
       # backend, neither of which the test can see from outside: a request for a site which nginx
       # doesn't serve over HTTPS goes to its default virtual host, and nginx's own error pages have
@@ -184,27 +137,11 @@ in
         log_format probe '$http_x_probe $server_name $status $upstream_status';
         access_log /var/log/nginx/probe.log probe;
       '';
-
-      # age's output differs on every run, so the key and ciphertext are made here rather than in the
-      # store, which keeps the test's derivations reproducible.
-      systemd.services.example-secrets = {
-        description = "Encrypt the test's secrets to a new age key";
-        requiredBy = ["json-secrets.service"];
-        before = ["json-secrets.service"];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-        };
-        path = [pkgs.age];
-        script = ''
-          (umask 077 && age-keygen -o /etc/age-key.txt)
-          age -r "$(age-keygen -y /etc/age-key.txt)" -o /etc/secrets.json.age ${secretsJson}
-        '';
-      };
     };
 
     # A machine on the server's subnet, at the address the server uses as its gateway.
     nodes.client = {
+      imports = [harness.client];
       services.restic.server = {
         enable = true;
         extraFlags = ["--no-auth"];
@@ -215,21 +152,6 @@ in
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python ${./puregym-stand-in.py} ${lib.escapeShellArgs [testSecrets.puregym.email testSecrets.puregym.pin "8080"]}";
       };
       networking.firewall.allowedTCPPorts = [8000 8080];
-      virtualisation.vlans = [1];
-      networking.interfaces.eth1 = {
-        ipv4.addresses = [
-          {
-            address = droplet.public.ipv4.gateway;
-            prefixLength = droplet.public.ipv4.prefixLength;
-          }
-        ];
-        ipv6.addresses = [
-          {
-            address = droplet.public.ipv6.gateway;
-            prefixLength = droplet.public.ipv6.prefixLength;
-          }
-        ];
-      };
     };
 
     testScript = assert lib.assertMsg (missingSites == []) "sites the example's services should serve, but nginx doesn't: ${toString missingSites}";
