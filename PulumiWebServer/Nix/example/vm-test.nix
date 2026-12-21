@@ -564,6 +564,10 @@ in
               # The configuration can't rule these out on its own: NixOS keeps an existing account's ID
               # even if the configuration asks for another.
               "/etc/passwd: a host user with an ID in the range": ("/etc/passwd", f"cat /tmp/saved && echo {shlex.quote(intruding)}"),
+              "/etc/passwd: a host user whose primary group ID is in the range": (
+                  "/etc/passwd",
+                  f"cat /tmp/saved && echo {shlex.quote(f'intruder:x:4242:{start + 5}::/var/empty:/run/current-system/sw/bin/nologin')}",
+              ),
               "/etc/group: a host group with an ID in the range": ("/etc/group", f"cat /tmp/saved && echo intruder:x:{start + 5}:"),
           }
           # Only the daemon's own check failing counts as its refusal. So systemd's limit on starts in
@@ -599,8 +603,9 @@ in
 
       # Settings can reach the agent from an environment file, which the configuration's checks
       # can't see. Before it registers with the server, the agent must refuse step limits which its
-      # Docker can't enforce, by any of Woodpecker's names for them, and a Docker other than its own,
-      # which it would use in preference to the one its start checks; but not settings it can honour.
+      # Docker can't enforce, by any of Woodpecker's names for them, a Docker other than its own,
+      # which it would use in preference to the one its start checks, and a backend other than
+      # Docker, which would run steps on the host; but not settings it can honour.
       with subtest("Woodpecker's agent refuses settings from its environment which its Docker can't honour"):
           env_file = "/run/woodpecker-agent-test.env"
           drop_in = f"/run/systemd/system/{agent}.service.d/test-environment.conf"
@@ -611,6 +616,7 @@ in
               "a step memory limit by Woodpecker's older name": "WOODPECKER_LIMIT_MEM=1073741824",
               "a step CPU quota by Woodpecker's older name": "WOODPECKER_LIMIT_CPU_QUOTA=50000",
               "another Docker for the backend": "WOODPECKER_BACKEND_DOCKER_HOST=unix:///run/woodpecker-elsewhere.sock",
+              "the local backend, which runs steps on the host": "WOODPECKER_BACKEND=local",
           }
           unrefused = []
           for name, line in refused.items():
@@ -625,9 +631,12 @@ in
               server.succeed(f"systemctl stop {agent}")
               if status == 0 or result != "exit-code" or registered != 0:
                   unrefused.append(f"{name} (start exited {status}, result {result}, {registered} registered)")
-          # The size of a step's /dev/shm is a mount's, which Docker sets without cgroups.
+          # The size of a step's /dev/shm is a mount's, which Docker sets without cgroups; a limit of
+          # 0, or an empty CPU set, is none.
           server.succeed(f"systemctl reset-failed {agent}")
-          server.succeed(f"echo WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE=268435456 > {env_file}")
+          server.succeed(
+              f"printf '%s\\n' WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE=268435456 WOODPECKER_LIMIT_MEM=0 WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET= > {env_file}"
+          )
           started = int(server.succeed("date +%s"))
           server.succeed(f"systemctl start {agent}")
           server.wait_until_succeeds(

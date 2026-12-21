@@ -8,8 +8,9 @@
 #
 # Without systemd's cgroup driver, which a system service can't use, rootless Docker has no cgroup
 # driver at all, so it can't enforce a pipeline step's resource limits, and would run steps
-# without them, by whichever of Woodpecker's names for them they're given. The size of a step's
-# /dev/shm isn't one of those: it's a mount's size, which Docker sets without cgroups.
+# without them, by whichever of Woodpecker's names for them they're given. A limit of 0, or an
+# empty CPU set, is none, so it's allowed. The size of a step's /dev/shm isn't one of those
+# limits: it's a mount's size, which Docker sets without cgroups.
 #
 # The example, which has none of these, must still evaluate, as must the example with what's
 # allowed, or the refusals would prove nothing.
@@ -69,6 +70,12 @@
   allowed = {
     "a step's /dev/shm size" = {
       services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE = "268435456";
+    };
+    "a step memory limit of 0, which is none" = {
+      services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_BACKEND_DOCKER_LIMIT_MEM = "0";
+    };
+    "an empty step CPU set, which is none" = {
+      services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_LIMIT_CPU_SET = "";
     };
   };
   accepted = lib.attrNames (lib.filterAttrs (_: module: evaluates (with' module)) refused);
