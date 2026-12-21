@@ -8,9 +8,11 @@
 #
 # Without systemd's cgroup driver, which a system service can't use, rootless Docker has no cgroup
 # driver at all, so it can't enforce a pipeline step's resource limits, and would run steps
-# without them.
+# without them, by whichever of Woodpecker's names for them they're given. The size of a step's
+# /dev/shm isn't one of those: it's a mount's size, which Docker sets without cgroups.
 #
-# The example, which has none of these, must still evaluate, or the refusals would prove nothing.
+# The example, which has none of these, must still evaluate, as must the example with what's
+# allowed, or the refusals would prove nothing.
 {
   lib,
   pkgs,
@@ -60,11 +62,20 @@
     "a step memory limit, which Docker can't enforce" = {
       services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_BACKEND_DOCKER_LIMIT_MEM = "1073741824";
     };
+    "a step memory limit by Woodpecker's older name" = {
+      services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_LIMIT_MEM = "1073741824";
+    };
+  };
+  allowed = {
+    "a step's /dev/shm size" = {
+      services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE = "268435456";
+    };
   };
   accepted = lib.attrNames (lib.filterAttrs (_: module: evaluates (with' module)) refused);
+  rejected = lib.attrNames (lib.filterAttrs (_: module: !(evaluates (with' module))) allowed);
 in
   if !(evaluates example)
   then throw "the example doesn't evaluate, so its refusals prove nothing"
-  else if accepted != []
-  then throw "configurations which Woodpecker's Docker can't honour evaluated: ${lib.concatStringsSep "; " accepted}"
+  else if accepted ++ rejected != []
+  then throw "configurations which Woodpecker's Docker can't honour evaluated: [${lib.concatStringsSep "; " accepted}]; ones it can didn't: [${lib.concatStringsSep "; " rejected}]"
   else pkgs.runCommand "woodpecker-docker-refusals" {} "touch $out"
