@@ -870,11 +870,28 @@ in
           assert status != 0, "the backup succeeded though a unit it stopped didn't start again"
           assert new_snapshots, f"the backup took no complete snapshot; its log was:\n{journal}"
           assert time_after == time_before, f"the backup reported success, at {time_after}"
-          assert broken in journal and "didn't start again" in journal, f"the backup's failure didn't name {broken}:\n{journal}"
+          # systemctl names the unit too, so it must be on the line of the backup's own message.
+          named = [line for line in journal.splitlines() if "didn't start again" in line and broken in line]
+          assert named, f"the backup's failure didn't name {broken}:\n{journal}"
           assert not unstarted, f"these didn't start again after the backup: {unstarted}"
           assert not leftover, "the backup left its list of stopped units, which the next would start first"
           wait_for_services()
           server.succeed("systemctl start backup-data.service")
+
+      # If systemd never took the request to start a unit, the unit is stopped but hasn't failed, so
+      # nothing would start it again but the backups' list of stopped units. The backup must fail and
+      # leave the list, for the next to start the unit from. Here systemd refuses the request.
+      with subtest("a unit whose start systemd refused is started by the next backup"):
+          drop_in = f"/run/systemd/system/{broken}.d/test-refuse-start.conf"
+          server.succeed(f"printf '[Unit]\\nRefuseManualStart=yes\\n' > {drop_in} && systemctl daemon-reload")
+          server.require_unit_state(broken, "active")
+          server.fail("systemctl start backup-data.service")
+          state = server.succeed(f"systemctl show --property=ActiveState --value {broken}").strip()
+          assert state == "inactive", f"{broken} is {state}, so this doesn't test a refused start"
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload")
+          server.succeed("systemctl start backup-data.service")
+          server.require_unit_state(broken, "active")
+          wait_for_services()
 
       # Before the server is replaced, final-backup stops the services and backs up their data for
       # the last time. A scheduled backup which has captured the data and started the services again
