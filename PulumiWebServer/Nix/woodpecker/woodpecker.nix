@@ -22,6 +22,32 @@
   # would reach it only after some 28,000 users; the daemon checks at start that nothing shares it.
   subordinateStart = 1879048192;
   subordinateCount = 65536;
+  # Woodpecker's settings for step limits which Docker enforces with cgroups, by each of its names
+  # for them (in Woodpecker 3.21's pipeline/backend/docker/flags.go). Rootless, the daemon has no
+  # cgroup driver (see its ExecStart), so would run steps without them. The size of a step's
+  # /dev/shm isn't one: it's a mount's size.
+  cgroupLimits = lib.concatMap (limit: ["WOODPECKER_BACKEND_DOCKER_LIMIT_${limit}" "WOODPECKER_LIMIT_${limit}"]) ["MEM_SWAP" "MEM" "CPU_QUOTA" "CPU_SHARES" "CPU_SET"];
+  # Before the agent registers with the server, refuses what it would do on a Docker other than its
+  # own or without limits it was given, wherever its environment came from, including an
+  # environment file, which the configuration's assertions can't see; then waits for its Docker.
+  agentPreflight = pkgs.writeShellScript "woodpecker-agent-preflight" ''
+    set -euo pipefail
+    for name in ${lib.concatStringsSep " " cgroupLimits}; do
+      if [ -n "''${!name:-}" ]; then
+        echo "$name is set, but Woodpecker's rootless Docker can't enforce it, so would run steps without it" >&2
+        exit 1
+      fi
+    done
+    # The agent uses WOODPECKER_BACKEND_DOCKER_HOST in preference to DOCKER_HOST, and the docker
+    # command below only DOCKER_HOST, so both must be the agent's own Docker.
+    for name in DOCKER_HOST WOODPECKER_BACKEND_DOCKER_HOST; do
+      if [ "''${!name:-}" != ${lib.escapeShellArg dockerHost} ]; then
+        echo "$name is ''${!name:-unset}, not ${dockerHost}, the agent's Docker" >&2
+        exit 1
+      fi
+    done
+    ${lib.getExe' pkgs.docker "docker"} version --format '{{.Server.Version}}' > /dev/null
+  '';
 in {
   options.services.woodpecker-config = {
     enable = lib.mkEnableOption "Woodpecker CI server";
@@ -159,6 +185,7 @@ in {
             WOODPECKER_CONNECT_RETRY_DELAY = "2s";
             WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
             DOCKER_HOST = dockerHost;
+            WOODPECKER_BACKEND_DOCKER_HOST = dockerHost;
           };
         };
       };
@@ -174,10 +201,10 @@ in {
       partOf = ["woodpecker-docker.service"];
       serviceConfig = {
         # The agent registers with the server before it looks for Docker, and if it then can't
-        # reach Docker, it exits leaving that registration behind: it can't keep the ID the server
-        # gave it to use next time, as /etc is read-only to it. So it doesn't start until Docker
-        # answers.
-        ExecStartPre = ["${lib.getExe' pkgs.docker "docker"} version --format {{.Server.Version}}"];
+        # use Docker, it exits leaving that registration behind: it can't keep the ID the server
+        # gave it to use next time, as /etc is read-only to it. So it doesn't start until its
+        # environment is one its Docker can honour, and Docker answers.
+        ExecStartPre = ["${agentPreflight}"];
         LoadCredential = ["agent_secret:${agentSecretFile}"];
         DynamicUser = lib.mkForce false;
         User = dockerUser;
@@ -219,7 +246,7 @@ in {
         lib.mapAttrsToList (name: user: "user ${name}'s UID ${toString user.uid}") (lib.filterAttrs (_: user: user.uid != null && inRange user.uid 1) config.users.users)
         ++ lib.mapAttrsToList (name: group: "group ${name}'s GID ${toString group.gid}") (lib.filterAttrs (_: group: group.gid != null && inRange group.gid 1) config.users.groups);
       own = config.users.users.${dockerUser};
-      limits = lib.filter (lib.hasPrefix "WOODPECKER_BACKEND_DOCKER_LIMIT_") (lib.attrNames config.services.woodpecker-agents.agents.docker-agent.environment);
+      limits = lib.intersectLists cgroupLimits (lib.attrNames config.services.woodpecker-agents.agents.docker-agent.environment);
     in [
       {
         assertion = subordinate ++ hostIds == [];
@@ -246,7 +273,7 @@ in {
         message = "woodpecker-config: ${dockerUser} must have exactly one range of subordinate UIDs and one of GIDs, from ${toString subordinateStart}, of ${toString subordinateCount}, and no automatic ones";
       }
       {
-        # See the cgroup driver on the daemon's ExecStart.
+        # See cgroupLimits; the agent's preflight checks its environment file for them too.
         assertion = limits == [];
         message = "woodpecker-config: Woodpecker's rootless Docker can't enforce a step's resource limits, so would run steps without them: ${lib.concatStringsSep ", " limits}";
       }
@@ -271,6 +298,8 @@ in {
       # The configuration is checked for the same when it's evaluated (see the assertions); this
       # catches anything allocated outside it, and accounts whose IDs NixOS kept from before.
       preStart = ''
+        # A failure to list the host's users or groups mustn't pass for their being none.
+        set -o pipefail
         uid=$(${pkgs.coreutils}/bin/id -u ${dockerUser})
         for file in /etc/subuid /etc/subgid; do
           ${pkgs.gawk}/bin/awk -F: -v user=${dockerUser} -v uid="$uid" -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
