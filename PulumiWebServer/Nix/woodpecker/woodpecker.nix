@@ -24,10 +24,11 @@
   subordinateCount = 65536;
   # Woodpecker's settings for step limits which Docker enforces with cgroups, by each of its names
   # for them (in Woodpecker 3.21's pipeline/backend/docker/flags.go). Rootless, the daemon has no
-  # cgroup driver (see its ExecStart), so would run steps without them. A limit of 0, or an empty
-  # CPU set, is none, so is allowed. The size of a step's /dev/shm isn't one: it's a mount's size.
+  # cgroup driver (see its ExecStart), so would run steps without them. An empty limit is
+  # none, as is 0, except as a CPU set, where it's the first CPU; so those are allowed. The size of
+  # a step's /dev/shm isn't one: it's a mount's size.
   cgroupLimits = lib.concatMap (limit: ["WOODPECKER_BACKEND_DOCKER_LIMIT_${limit}" "WOODPECKER_LIMIT_${limit}"]) ["MEM_SWAP" "MEM" "CPU_QUOTA" "CPU_SHARES" "CPU_SET"];
-  noLimit = value: value == "" || value == "0";
+  noLimit = name: value: value == "" || (value == "0" && !(lib.hasSuffix "_CPU_SET" name));
   # Before the agent registers with the server, refuses what it would do other than on its own
   # Docker, or without limits it was given, wherever its environment came from, including an
   # environment file, which the configuration's assertions can't see; then waits for its Docker.
@@ -39,7 +40,8 @@
     fi
     for name in ${lib.concatStringsSep " " cgroupLimits}; do
       value=''${!name:-}
-      if [ -n "$value" ] && [ "$value" != 0 ]; then
+      # As noLimit does.
+      if [ -n "$value" ] && { [ "$value" != 0 ] || [[ "$name" = *_CPU_SET ]]; }; then
         echo "$name is set, but Woodpecker's rootless Docker can't enforce it, so would run steps without it" >&2
         exit 1
       fi
@@ -253,7 +255,7 @@ in {
         ++ lib.mapAttrsToList (name: group: "group ${name}'s GID ${toString group.gid}") (lib.filterAttrs (_: group: group.gid != null && inRange group.gid 1) config.users.groups);
       own = config.users.users.${dockerUser};
       environment = config.services.woodpecker-agents.agents.docker-agent.environment;
-      limits = lib.filter (name: !(noLimit (toString environment.${name}))) (lib.intersectLists cgroupLimits (lib.attrNames environment));
+      limits = lib.filter (name: !(noLimit name (toString environment.${name}))) (lib.intersectLists cgroupLimits (lib.attrNames environment));
     in [
       {
         assertion = subordinate ++ hostIds == [];
