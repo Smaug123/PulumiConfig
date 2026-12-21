@@ -169,7 +169,9 @@
       # lose the work which stopped it, nor stay on the list for the next run to start before
       # anything else, so it's noted, for report_unstarted to fail the script once that work is
       # done. They're started together, so that systemd orders them. A oneshot which started is
-      # inactive again, so what didn't start is what failed or is waiting to try again.
+      # inactive again, so what didn't start is what failed or is waiting to try again. If nothing
+      # is, systemd may never have taken the request, and only the list would start those units
+      # again, so the script fails there and leaves it.
       start_units() {
         rm -f ${inProgress}
         if [ ''${#running[@]} -gt 0 ] && ! systemctl start "''${running[@]}"; then
@@ -180,7 +182,7 @@
             fi
           done
           if [ ''${#unstarted[@]} -eq 0 ]; then
-            unstarted=("whichever of ''${running[*]} systemctl couldn't start")
+            fail "systemctl couldn't start all of ''${running[*]}, but none has failed; the next run will try again"
           fi
         fi
         rm -f ${stoppedUnits}
