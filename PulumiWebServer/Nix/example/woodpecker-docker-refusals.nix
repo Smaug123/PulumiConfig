@@ -66,6 +66,9 @@
     "a step memory limit by Woodpecker's older name" = {
       services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_LIMIT_MEM = "1073741824";
     };
+    "a step CPU set of 0, which is the first CPU" = {
+      services.woodpecker-agents.agents.docker-agent.environment.WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET = "0";
+    };
   };
   allowed = {
     "a step's /dev/shm size" = {

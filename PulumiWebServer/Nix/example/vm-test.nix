@@ -615,6 +615,7 @@ in
               "a step memory limit": "WOODPECKER_BACKEND_DOCKER_LIMIT_MEM=1073741824",
               "a step memory limit by Woodpecker's older name": "WOODPECKER_LIMIT_MEM=1073741824",
               "a step CPU quota by Woodpecker's older name": "WOODPECKER_LIMIT_CPU_QUOTA=50000",
+              "a step CPU set of 0, which is the first CPU": "WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET=0",
               "another Docker for the backend": "WOODPECKER_BACKEND_DOCKER_HOST=unix:///run/woodpecker-elsewhere.sock",
               "the local backend, which runs steps on the host": "WOODPECKER_BACKEND=local",
           }
