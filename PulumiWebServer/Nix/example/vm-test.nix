@@ -843,6 +843,56 @@ in
           wait_for_services()
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
 
+      # A unit which a backup stopped, and which then won't start again, mustn't lose the backup,
+      # keep the other units stopped, nor stop later backups: the backup takes its snapshot, starts
+      # what it can, and then fails, naming the unit, without counting as a backup which succeeded.
+      with subtest("a backup finishes, then fails, when a unit it stopped won't start again"):
+          broken = "container@radicale.service"
+          others = ["container@syncthing.service", "container@gitea.service"]
+          drop_in = f"/run/systemd/system/{broken}.d/test-fail-start.conf"
+          # The running unit is unaffected until it next starts, which is when the backup starts it.
+          server.succeed(
+              f"mkdir -p $(dirname {drop_in}) && printf '[Service]\\nExecStartPre=/run/current-system/sw/bin/false\\n' > {drop_in}"
+          )
+          server.succeed("systemctl daemon-reload")
+          server.require_unit_state(broken, "active")
+          complete = f"{restic} snapshots --json --tag ${s.backups.tag},complete"
+          snapshots_before = {s["id"] for s in json.loads(server.succeed(complete))}
+          time_before = backup_time()
+          status, _ = server.execute("systemctl start backup-data.service")
+          invocation = server.succeed("systemctl show --property=InvocationID --value backup-data.service").strip()
+          journal = server.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --output=cat")
+          new_snapshots = {s["id"] for s in json.loads(server.succeed(complete))} - snapshots_before
+          time_after = backup_time()
+          unstarted = [unit for unit in others if server.execute(f"systemctl is-active --quiet {unit}")[0] != 0]
+          leftover = server.execute("test -e /run/backups-stopped-units")[0] == 0
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload && systemctl reset-failed {broken} && systemctl start {broken}")
+          assert status != 0, "the backup succeeded though a unit it stopped didn't start again"
+          assert new_snapshots, f"the backup took no complete snapshot; its log was:\n{journal}"
+          assert time_after == time_before, f"the backup reported success, at {time_after}"
+          # systemctl names the unit too, so it must be on the line of the backup's own message.
+          named = [line for line in journal.splitlines() if "didn't start again" in line and broken in line]
+          assert named, f"the backup's failure didn't name {broken}:\n{journal}"
+          assert not unstarted, f"these didn't start again after the backup: {unstarted}"
+          assert not leftover, "the backup left its list of stopped units, which the next would start first"
+          wait_for_services()
+          server.succeed("systemctl start backup-data.service")
+
+      # If systemd never took the request to start a unit, the unit is stopped but hasn't failed, so
+      # nothing would start it again but the backups' list of stopped units. The backup must fail and
+      # leave the list, for the next to start the unit from. Here systemd refuses the request.
+      with subtest("a unit whose start systemd refused is started by the next backup"):
+          drop_in = f"/run/systemd/system/{broken}.d/test-refuse-start.conf"
+          server.succeed(f"printf '[Unit]\\nRefuseManualStart=yes\\n' > {drop_in} && systemctl daemon-reload")
+          server.require_unit_state(broken, "active")
+          server.fail("systemctl start backup-data.service")
+          state = server.succeed(f"systemctl show --property=ActiveState --value {broken}").strip()
+          assert state == "inactive", f"{broken} is {state}, so this doesn't test a refused start"
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload")
+          server.succeed("systemctl start backup-data.service")
+          server.require_unit_state(broken, "active")
+          wait_for_services()
+
       # Before the server is replaced, final-backup stops the services and backs up their data for
       # the last time. A scheduled backup which has captured the data and started the services again
       # may still be running, and misses what's written since. final-backup must wait for it, and

@@ -138,6 +138,7 @@
 
       units=(${lib.escapeShellArgs units})
       running=()
+      unstarted=()
 
       # Stops every unit, after noting which were running, so that only those are started again.
       # The list is written before the units are fenced, so that a run which is killed leaves it.
@@ -164,17 +165,38 @@
         done
       }
 
+      # Starts the units which were running. One which won't start mustn't keep the others stopped,
+      # lose the work which stopped it, nor stay on the list for the next run to start before
+      # anything else, so it's noted, for report_unstarted to fail the script once that work is
+      # done. They're started together, so that systemd orders them. A oneshot which started is
+      # inactive again, so what didn't start is what failed or is waiting to try again. If nothing
+      # is, systemd may never have taken the request, and only the list would start those units
+      # again, so the script fails there and leaves it.
       start_units() {
         rm -f ${inProgress}
-        if [ ''${#running[@]} -gt 0 ]; then
-          systemctl start "''${running[@]}"
+        if [ ''${#running[@]} -gt 0 ] && ! systemctl start "''${running[@]}"; then
+          for unit in "''${running[@]}"; do
+            if systemctl is-failed --quiet "$unit" \
+              || [ "$(systemctl show --property=SubState --value "$unit")" = auto-restart ]; then
+              unstarted+=("$unit")
+            fi
+          done
+          if [ ''${#unstarted[@]} -eq 0 ]; then
+            fail "systemctl couldn't start all of ''${running[*]}, but none has failed; the next run will try again"
+          fi
         fi
         rm -f ${stoppedUnits}
       }
 
+      report_unstarted() {
+        if [ ''${#unstarted[@]} -gt 0 ]; then
+          fail "these didn't start again: ''${unstarted[*]}"
+        fi
+      }
+
       # A run which was killed while the units were stopped left a list of those to start again.
-      # Unless a restore had started replacing their data, they're started before anything which
-      # could fail.
+      # Unless a restore had started replacing their data, they're started before anything else
+      # which could fail; any which won't start are reported when this run has done its work.
       if [ -e ${stoppedUnits} ]; then
         mapfile -t running < ${stoppedUnits}
       fi
@@ -358,6 +380,10 @@
         restic forget --tag ${cfg.tag} --group-by host,paths,tags \
           --keep-daily 7 --keep-weekly 5 --keep-monthly 12 --prune
         restic check --read-data-subset=10%
+
+        # The snapshot is kept, but a backup which left a service stopped didn't succeed, so it's
+        # neither reported as the latest success nor recorded for final-backup.
+        report_unstarted
 
         # Node exporter reads only files ending in .prom, so it never sees a partly written one.
         cat > ${metrics}/backups.prom.new <<EOF
@@ -629,6 +655,9 @@
       + lib.optionalString usesPostgres ''
         # The old databases, including any which earlier restores replaced but didn't drop.
         drop_matching '^backup_replaced_'
+      ''
+      + ''
+        report_unstarted
       '';
   };
 in {
