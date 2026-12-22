@@ -1046,6 +1046,33 @@ in
           wait_for_services()
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
 
+      # The backups stop Woodpecker's agent along with its server, and the agent won't start while
+      # its Docker is down. That mustn't cost the backup: it takes its snapshot, then fails, naming
+      # the agent, which starts by itself once Docker is back.
+      with subtest("a backup keeps its snapshot while Woodpecker's Docker can't start"):
+          agent = "woodpecker-agent-docker-agent.service"
+          home = server.succeed("getent passwd woodpecker-agent | cut -d: -f6").strip()
+          data_root = f"{home}/.local/share/docker"
+          server.succeed(f"systemctl stop {agent} woodpecker-docker")
+          server.succeed(f"mv {data_root} {data_root}.aside && touch {data_root}")
+          server.fail(f"systemctl start {agent}")
+          server.wait_until_succeeds(
+              f"systemctl show --property=SubState --value {agent} | grep -qx auto-restart", timeout=60
+          )
+          complete = f"{restic} snapshots --json --tag ${s.backups.tag},complete"
+          snapshots_before = {s["id"] for s in json.loads(server.succeed(complete))}
+          status, _ = server.execute("systemctl start backup-data.service")
+          invocation = server.succeed("systemctl show --property=InvocationID --value backup-data.service").strip()
+          journal = server.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --output=cat")
+          new_snapshots = {s["id"] for s in json.loads(server.succeed(complete))} - snapshots_before
+          server.succeed(f"rm {data_root} && mv {data_root}.aside {data_root}")
+          server.succeed("systemctl reset-failed woodpecker-docker && systemctl start woodpecker-docker")
+          assert new_snapshots, f"the backup took no complete snapshot; its log was:\n{journal}"
+          named = [line for line in journal.splitlines() if "didn't start again" in line and agent in line]
+          assert status != 0 and named, f"the backup exited {status} without naming {agent}:\n{journal}"
+          server.wait_until_succeeds(f"systemctl is-active --quiet {agent}", timeout=120)
+          wait_for_services()
+
       # A unit which a backup stopped, and which then won't start again, mustn't lose the backup,
       # keep the other units stopped, nor stop later backups: the backup takes its snapshot, starts
       # what it can, and then fails, naming the unit, without counting as a backup which succeeded.
