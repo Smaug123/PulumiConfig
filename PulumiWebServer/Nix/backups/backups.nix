@@ -140,13 +140,30 @@
       running=()
       unstarted=()
 
-      # Stops every unit, after noting which were running, so that only those are started again.
+      # These each read a unit's state and any queued job at once, as it could change between reads.
+      # A stopped unit with a job is due to start: systemd stops a unit and queues its start when it
+      # restarts something which that unit is part of.
+      due_to_start='ActiveState=(inactive|failed).*Job=[1-9]|Job=[1-9].*ActiveState=(inactive|failed)'
+
+      running_or_due() {
+        properties=$(systemctl show --property=ActiveState --property=Job "$1")
+        [[ "$properties" =~ ActiveState=(active|activating|reloading) || "$properties" =~ $due_to_start ]]
+      }
+
+      # For a unit whose start has been tried, so that if it's activating, it's trying again.
+      failed_to_start() {
+        properties=$(systemctl show --property=ActiveState --property=Job "$1")
+        [[ "$properties" =~ ActiveState=(failed|activating) || "$properties" =~ $due_to_start ]]
+      }
+
+      # Stops every unit, after noting which were running or due to, so that only those are started
+      # again.
       # The list is written before the units are fenced, so that a run which is killed leaves it.
       stop_units() {
         for unit in "''${units[@]}"; do
-          case "$(systemctl show --property=ActiveState --value "$unit")" in
-            active | activating | reloading) running+=("$unit") ;;
-          esac
+          if running_or_due "$unit"; then
+            running+=("$unit")
+          fi
         done
         : > ${stoppedUnits}
         if [ ''${#running[@]} -gt 0 ]; then
@@ -169,15 +186,14 @@
       # lose the work which stopped it, nor stay on the list for the next run to start before
       # anything else, so it's noted, for report_unstarted to fail the script once that work is
       # done. They're started together, so that systemd orders them. A oneshot which started is
-      # inactive again, so what didn't start is what failed or is waiting to try again. If nothing
-      # is, systemd may never have taken the request, and only the list would start those units
-      # again, so the script fails there and leaves it.
+      # inactive again, so what didn't start is what failed or is still trying. If nothing is,
+      # systemd may never have taken the request, and only the list would start those units again,
+      # so the script fails there and leaves it.
       start_units() {
         rm -f ${inProgress}
         if [ ''${#running[@]} -gt 0 ] && ! systemctl start "''${running[@]}"; then
           for unit in "''${running[@]}"; do
-            if systemctl is-failed --quiet "$unit" \
-              || [ "$(systemctl show --property=SubState --value "$unit")" = auto-restart ]; then
+            if failed_to_start "$unit"; then
               unstarted+=("$unit")
             fi
           done
