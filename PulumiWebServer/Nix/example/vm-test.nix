@@ -1051,13 +1051,19 @@ in
       # the agent, which starts by itself once Docker is back.
       with subtest("a backup keeps its snapshot while Woodpecker's Docker can't start"):
           agent = "woodpecker-agent-docker-agent.service"
-          home = server.succeed("getent passwd woodpecker-agent | cut -d: -f6").strip()
-          data_root = f"{home}/.local/share/docker"
+          # Docker takes a while to fail, and each time systemd tries it again, it stops the agent and
+          # queues its start until Docker has failed. The backup begins with the agent in that state,
+          # inactive though it's due to start.
+          drop_in = "/run/systemd/system/woodpecker-docker.service.d/test-fail-start.conf"
           server.succeed(f"systemctl stop {agent} woodpecker-docker")
-          server.succeed(f"mv {data_root} {data_root}.aside && touch {data_root}")
+          server.succeed(
+              f"mkdir -p $(dirname {drop_in}) && printf '%s\\n' '[Service]' \"ExecStartPre=/run/current-system/sw/bin/sh -c 'sleep 15; false'\" > {drop_in}"
+          )
+          server.succeed("systemctl daemon-reload")
           server.fail(f"systemctl start {agent}")
           server.wait_until_succeeds(
-              f"systemctl show --property=SubState --value {agent} | grep -qx auto-restart", timeout=60
+              f"test $(systemctl show --property=ActiveState --property=Job {agent} | grep -cE '^(ActiveState=inactive|Job=[1-9][0-9]*)$') = 2",
+              timeout=60,
           )
           complete = f"{restic} snapshots --json --tag ${s.backups.tag},complete"
           snapshots_before = {s["id"] for s in json.loads(server.succeed(complete))}
@@ -1065,8 +1071,8 @@ in
           invocation = server.succeed("systemctl show --property=InvocationID --value backup-data.service").strip()
           journal = server.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --output=cat")
           new_snapshots = {s["id"] for s in json.loads(server.succeed(complete))} - snapshots_before
-          server.succeed(f"rm {data_root} && mv {data_root}.aside {data_root}")
-          server.succeed("systemctl reset-failed woodpecker-docker && systemctl start woodpecker-docker")
+          # Docker is put right, and systemd's own next try starts it and the agent.
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload")
           assert new_snapshots, f"the backup took no complete snapshot; its log was:\n{journal}"
           named = [line for line in journal.splitlines() if "didn't start again" in line and agent in line]
           assert status != 0 and named, f"the backup exited {status} without naming {agent}:\n{journal}"
