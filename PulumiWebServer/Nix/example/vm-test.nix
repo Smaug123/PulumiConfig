@@ -605,7 +605,8 @@ in
       # can't see. Before it registers with the server, the agent must refuse step limits which its
       # Docker can't enforce, by any of Woodpecker's names for them, a Docker other than its own,
       # which it would use in preference to the one its start checks, and a backend other than
-      # Docker, which would run steps on the host; but not settings it can honour.
+      # Docker, which would run steps on the host; and it must fail, still before it registers, with
+      # Docker settings which its backend can't use. But it must take settings it can honour.
       with subtest("Woodpecker's agent refuses settings from its environment which its Docker can't honour"):
           env_file = "/run/woodpecker-agent-test.env"
           drop_in = f"/run/systemd/system/{agent}.service.d/test-environment.conf"
@@ -618,35 +619,42 @@ in
               "a step CPU set of 0, which is the first CPU": "WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET=0",
               "another Docker for the backend": "WOODPECKER_BACKEND_DOCKER_HOST=unix:///run/woodpecker-elsewhere.sock",
               "the local backend, which runs steps on the host": "WOODPECKER_BACKEND=local",
+              "a Docker API version which its Docker doesn't have": "WOODPECKER_BACKEND_DOCKER_API_VERSION=1.10",
+              "a certificate directory which doesn't exist": "WOODPECKER_BACKEND_DOCKER_CERT_PATH=/var/empty/none",
           }
-          unrefused = []
+          wrong = []
           for name, line in refused.items():
               server.succeed(f"systemctl stop {agent} && systemctl reset-failed {agent}")
               server.succeed(f"echo {shlex.quote(line)} > {env_file}")
               agents_before = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'"))
-              status, _ = server.execute(f"systemctl start {agent}")
-              result = server.succeed(f"systemctl show --property=Result --value {agent}").strip()
-              # Long enough for an agent which had started to register.
+              server.execute(f"systemctl start {agent}")
+              # Long enough for an agent which had started to register, and less than systemd waits
+              # before it tries a failed one again.
               server.sleep(10)
+              result = server.succeed(f"systemctl show --property=Result --value {agent}").strip()
               registered = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'")) - agents_before
               server.succeed(f"systemctl stop {agent}")
-              if status == 0 or result != "exit-code" or registered != 0:
-                  unrefused.append(f"{name} (start exited {status}, result {result}, {registered} registered)")
+              if result != "exit-code" or registered != 0:
+                  wrong.append(f"didn't refuse {name} (result {result}, {registered} registered)")
           # The size of a step's /dev/shm is a mount's, which Docker sets without cgroups; a limit of
-          # 0, or an empty CPU set, is none.
+          # 0, or an empty CPU set, is none. Woodpecker's own name for the API version, here empty for
+          # the latest, takes precedence over Docker's.
           server.succeed(f"systemctl reset-failed {agent}")
           server.succeed(
-              f"printf '%s\\n' WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE=268435456 WOODPECKER_LIMIT_MEM=0 WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET= > {env_file}"
+              f"printf '%s\\n' WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE=268435456 WOODPECKER_LIMIT_MEM=0 WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET= WOODPECKER_BACKEND_DOCKER_API_VERSION= DOCKER_API_VERSION=1.10 > {env_file}"
           )
           started = int(server.succeed("date +%s"))
-          server.succeed(f"systemctl start {agent}")
-          server.wait_until_succeeds(
-              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -ge {started}",
-              timeout=120,
-          )
+          status, _ = server.execute(f"systemctl start {agent}")
+          if status == 0:
+              server.wait_until_succeeds(
+                  f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -ge {started}",
+                  timeout=120,
+              )
+          else:
+              wrong.append("refused settings which its Docker can honour")
           server.succeed(f"systemctl stop {agent} && rm {drop_in} {env_file} && systemctl daemon-reload")
           server.succeed(f"systemctl reset-failed {agent} && systemctl start {agent}")
-          assert not unrefused, f"the agent didn't refuse: {'; '.join(unrefused)}"
+          assert not wrong, f"the agent {'; '.join(wrong)}"
 
       # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
       # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
