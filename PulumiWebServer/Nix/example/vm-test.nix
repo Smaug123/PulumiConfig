@@ -462,7 +462,7 @@ in
       with subtest("Woodpecker's Docker isn't root, and runs a pipeline"):
           agent = "woodpecker-agent-docker-agent"
           environment = server.succeed(f"systemctl show --property=Environment --value {agent}").split()
-          docker_hosts = [e.removeprefix("DOCKER_HOST=") for e in environment if e.startswith("DOCKER_HOST=")]
+          docker_hosts = [e.split("=", 1)[1] for e in environment if e.startswith("WOODPECKER_BACKEND_DOCKER_HOST=")]
           docker_host = docker_hosts[0] if docker_hosts else "unix:///var/run/docker.sock"
           socket = docker_host.removeprefix("unix://")
           daemons = server.succeed("ps -o uid= -o pid= -C dockerd || true").split("\n")

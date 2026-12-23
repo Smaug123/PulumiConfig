@@ -1,0 +1,59 @@
+--- a/cmd/agent/core/agent.go
++++ b/cmd/agent/core/agent.go
+@@ -104,6 +104,28 @@
+ 
+ 	agentConfig := readAgentConfig(agentConfigPath)
+ 
++	// Before authenticating, as the server then records an agent, which would be left behind if the
++	// engine couldn't be loaded.
++	backendCtx := context.WithValue(agentCtx, types.CliCommand, c)
++	backendName := c.String("backend-engine")
++	backendEngine, err := backend.FindBackend(backendCtx, backends, backendName)
++	if err != nil {
++		log.Error().Err(err).Msgf("cannot find backend engine '%s'", backendName)
++		return err
++	}
++	if !backendEngine.IsAvailable(backendCtx) {
++		log.Error().Str("engine", backendEngine.Name()).Msg("selected backend engine is unavailable")
++		return fmt.Errorf("selected backend engine %s is unavailable", backendEngine.Name())
++	}
++
++	// load engine (e.g. init api client)
++	engInfo, err := backendEngine.Load(backendCtx)
++	if err != nil {
++		log.Error().Err(err).Msg("cannot load backend engine")
++		return err
++	}
++	log.Debug().Msgf("loaded %s backend engine", backendEngine.Name())
++
+ 	grpcClientCtx, grpcClientCtxCancel := context.WithCancelCause(context.Background())
+ 	defer grpcClientCtxCancel(nil)
+ 
+@@ -159,27 +181,6 @@
+ 		return err
+ 	}
+ 
+-	// new engine
+-	backendCtx := context.WithValue(agentCtx, types.CliCommand, c)
+-	backendName := c.String("backend-engine")
+-	backendEngine, err := backend.FindBackend(backendCtx, backends, backendName)
+-	if err != nil {
+-		log.Error().Err(err).Msgf("cannot find backend engine '%s'", backendName)
+-		return err
+-	}
+-	if !backendEngine.IsAvailable(backendCtx) {
+-		log.Error().Str("engine", backendEngine.Name()).Msg("selected backend engine is unavailable")
+-		return fmt.Errorf("selected backend engine %s is unavailable", backendEngine.Name())
+-	}
+-
+-	// load engine (e.g. init api client)
+-	engInfo, err := backendEngine.Load(backendCtx)
+-	if err != nil {
+-		log.Error().Err(err).Msg("cannot load backend engine")
+-		return err
+-	}
+-	log.Debug().Msgf("loaded %s backend engine", backendEngine.Name())
+-
+ 	customLabels := make(map[string]string)
+ 	if err := stringSliceAddToMap(c.StringSlice("labels"), customLabels); err != nil {
+ 		return err

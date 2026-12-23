@@ -31,7 +31,9 @@
   noLimit = name: value: value == "" || (value == "0" && !(lib.hasSuffix "_CPU_SET" name));
   # Before the agent registers with the server, refuses what it would do other than on its own
   # Docker, or without limits it was given, wherever its environment came from, including an
-  # environment file, which the configuration's assertions can't see; then waits for its Docker.
+  # environment file, which the configuration's assertions can't see; then checks that its Docker
+  # answers. Whether the agent can use that Docker with its other settings, the agent finds out for
+  # itself before it registers (see its patches).
   agentPreflight = pkgs.writeShellScript "woodpecker-agent-preflight" ''
     set -euo pipefail
     if [ "''${WOODPECKER_BACKEND:-}" != docker ]; then
@@ -46,15 +48,14 @@
         exit 1
       fi
     done
-    # The agent uses WOODPECKER_BACKEND_DOCKER_HOST in preference to DOCKER_HOST, and the docker
-    # command below only DOCKER_HOST, so both must be the agent's own Docker.
-    for name in DOCKER_HOST WOODPECKER_BACKEND_DOCKER_HOST; do
-      if [ "''${!name:-}" != ${lib.escapeShellArg dockerHost} ]; then
-        echo "$name is ''${!name:-unset}, not ${dockerHost}, the agent's Docker" >&2
-        exit 1
-      fi
-    done
-    ${lib.getExe' pkgs.docker "docker"} version --format '{{.Server.Version}}' > /dev/null
+    # The agent uses this in preference to DOCKER_HOST.
+    if [ "''${WOODPECKER_BACKEND_DOCKER_HOST:-}" != ${lib.escapeShellArg dockerHost} ]; then
+      echo "WOODPECKER_BACKEND_DOCKER_HOST is ''${WOODPECKER_BACKEND_DOCKER_HOST:-unset}, not ${dockerHost}, the agent's Docker" >&2
+      exit 1
+    fi
+    # Without the agent's environment, as the docker command would read settings from it which
+    # Woodpecker overrides with its own.
+    ${pkgs.coreutils}/bin/env -i DOCKER_HOST=${lib.escapeShellArg dockerHost} HOME=/var/empty ${lib.getExe' pkgs.docker "docker"} version --format '{{.Server.Version}}' > /dev/null
   '';
 in {
   options.services.woodpecker-config = {
@@ -178,9 +179,13 @@ in {
           enable = true;
           # Woodpecker 3.21's agent ignores SIGTERM while it waits between attempts to reach the
           # server, so with the attempts below, stopping it while the server was down would wait out
-          # systemd's stop timeout. The patch has it stop at once instead.
+          # systemd's stop timeout. The first patch has it stop at once instead.
+          # It also authenticates with the server, which records it as an agent, before it loads its
+          # backend, so if it then can't use Docker, it leaves that record behind: it can't keep the
+          # ID the server gave it to use next time, as /etc is read-only to it. The second patch has
+          # it load the backend first.
           package = pkgs.woodpecker-agent.overrideAttrs (old: {
-            patches = (old.patches or []) ++ [./agent-stops-while-waiting.patch];
+            patches = (old.patches or []) ++ [./agent-stops-while-waiting.patch ./agent-loads-backend-before-registering.patch];
           });
           environment = {
             WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
@@ -192,7 +197,6 @@ in {
             WOODPECKER_CONNECT_RETRY_COUNT = "150";
             WOODPECKER_CONNECT_RETRY_DELAY = "2s";
             WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
-            DOCKER_HOST = dockerHost;
             WOODPECKER_BACKEND_DOCKER_HOST = dockerHost;
           };
         };
@@ -208,9 +212,7 @@ in {
       after = ["woodpecker-docker.service"];
       partOf = ["woodpecker-docker.service"];
       serviceConfig = {
-        # The agent registers with the server before it looks for Docker, and if it then can't
-        # use Docker, it exits leaving that registration behind: it can't keep the ID the server
-        # gave it to use next time, as /etc is read-only to it. So it doesn't start until its
+        # So that the agent's start fails, rather than the agent soon after it, unless its
         # environment is one its Docker can honour, and Docker answers.
         ExecStartPre = ["${agentPreflight}"];
         LoadCredential = ["agent_secret:${agentSecretFile}"];
