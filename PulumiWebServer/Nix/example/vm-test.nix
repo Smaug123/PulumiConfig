@@ -1054,37 +1054,88 @@ in
           wait_for_services()
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
 
+      # Starts a backup, which waits for the backups' lock before it looks at any unit. A backup is
+      # ordered after the units it stops, so started later it would wait for any which was starting,
+      # rather than find it so.
+      def start_held_backup():
+          server.succeed("systemd-run --collect --unit=hold-backups $(command -v flock) /run/backups.lock $(command -v sleep) infinity")
+          server.wait_until_fails("flock --nonblock /run/backups.lock true", timeout=30)
+          server.succeed("systemctl start --no-block backup-data.service")
+          server.wait_until_succeeds(
+              "systemctl show --property=ActiveState --value backup-data.service | grep -qx activating", timeout=30
+          )
+
+      # Lets the backup go on, and makes the file `gate` once it has noted which units to start
+      # again, which it does before it makes /run/backups-in-progress. Returns the backup's result
+      # and log.
+      def release_backup(gate):
+          stopping = f"systemctl stop hold-backups; until [ -e /run/backups-in-progress ]; do sleep 0.1; done; touch {gate}"
+          server.succeed(f"timeout 120 sh -c {shlex.quote(stopping)}")
+          server.wait_until_succeeds(
+              "systemctl show --property=ActiveState --value backup-data.service | grep -qxE 'inactive|failed'", timeout=600
+          )
+          result = server.succeed("systemctl show --property=Result --value backup-data.service").strip()
+          invocation = server.succeed("systemctl show --property=InvocationID --value backup-data.service").strip()
+          return result, server.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --output=cat")
+
       # The backups stop Woodpecker's agent along with its server, and the agent won't start while
       # its Docker is down. That mustn't cost the backup: it takes its snapshot, then fails, naming
       # the agent, which starts by itself once Docker is back.
       with subtest("a backup keeps its snapshot while Woodpecker's Docker can't start"):
           agent = "woodpecker-agent-docker-agent.service"
-          # Docker takes a while to fail, and each time systemd tries it again, it stops the agent and
-          # queues its start until Docker has failed. The backup begins with the agent in that state,
-          # inactive though it's due to start.
+          gate = "/run/test-gate"
+          # Docker fails every time, but not before the gate is there. Whenever it's started again,
+          # the agent is stopped, with its start queued until Docker has started or failed. The
+          # backup finds the agent in that state, inactive though it's due to start.
           drop_in = "/run/systemd/system/woodpecker-docker.service.d/test-fail-start.conf"
-          server.succeed(f"systemctl stop {agent} woodpecker-docker")
+          fail_after_gate = f"until [ -e {gate} ]; do sleep 0.1; done; sleep 1; false"
           server.succeed(
-              f"mkdir -p $(dirname {drop_in}) && printf '%s\\n' '[Service]' \"ExecStartPre=/run/current-system/sw/bin/sh -c 'sleep 15; false'\" > {drop_in}"
+              f"mkdir -p $(dirname {drop_in}) && printf '%s\\n' '[Service]' TimeoutStartSec=infinity \"ExecStartPre=/run/current-system/sw/bin/sh -c '{fail_after_gate}'\" > {drop_in}"
           )
           server.succeed("systemctl daemon-reload")
-          server.fail(f"systemctl start {agent}")
-          server.wait_until_succeeds(
-              f"test $(systemctl show --property=ActiveState --property=Job {agent} | grep -cE '^(ActiveState=inactive|Job=[1-9][0-9]*)$') = 2",
-              timeout=60,
-          )
+          server.require_unit_state(agent, "active")
           complete = f"{restic} snapshots --json --tag ${s.backups.tag},complete"
           snapshots_before = {s["id"] for s in json.loads(server.succeed(complete))}
-          status, _ = server.execute("systemctl start backup-data.service")
-          invocation = server.succeed("systemctl show --property=InvocationID --value backup-data.service").strip()
-          journal = server.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --output=cat")
+          start_held_backup()
+          server.succeed("systemctl restart --no-block woodpecker-docker")
+          server.wait_until_succeeds(
+              f"systemctl show --property=ActiveState --value {agent} | grep -qx inactive && systemctl list-jobs --no-legend {agent} | grep -qw start",
+              timeout=60,
+          )
+          result, journal = release_backup(gate)
           new_snapshots = {s["id"] for s in json.loads(server.succeed(complete))} - snapshots_before
-          # Docker is put right, and systemd's own next try starts it and the agent.
+          # Docker is put right, and systemd's own next try starts it and the agent. The gate stays
+          # until then, as a start which is under way may yet look for it.
           server.succeed(f"rm {drop_in} && systemctl daemon-reload")
           assert new_snapshots, f"the backup took no complete snapshot; its log was:\n{journal}"
           named = [line for line in journal.splitlines() if "didn't start again" in line and agent in line]
-          assert status != 0 and named, f"the backup exited {status} without naming {agent}:\n{journal}"
+          assert result != "success" and named, f"the backup's result was {result}, without naming {agent}:\n{journal}"
           server.wait_until_succeeds(f"systemctl is-active --quiet {agent}", timeout=120)
+          server.succeed(f"rm {gate}")
+          wait_for_services()
+
+      # When Docker restarts, the agent is stopping before its start is queued. A backup which begins
+      # then must start it again too, as stopping it cancels the rest of its restart.
+      with subtest("a backup starts Woodpecker's agent again if it found it restarting"):
+          drop_in = f"/run/systemd/system/{agent}.d/test-slow-stop.conf"
+          # Run as root, outside the agent's sandbox. The running agent takes this up at once.
+          server.succeed(
+              f"mkdir -p $(dirname {drop_in}) && printf '%s\\n' '[Service]' TimeoutStopSec=infinity \"ExecStop=+/run/current-system/sw/bin/sh -c 'until [ -e {gate} ]; do sleep 0.1; done'\" > {drop_in}"
+          )
+          server.succeed("systemctl daemon-reload")
+          server.require_unit_state(agent, "active")
+          start_held_backup()
+          server.succeed("systemctl restart --no-block woodpecker-docker")
+          server.wait_until_succeeds(
+              f"systemctl show --property=ActiveState --value {agent} | grep -qx deactivating && systemctl list-jobs --no-legend {agent} | grep -qw restart",
+              timeout=60,
+          )
+          result, journal = release_backup(gate)
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload")
+          state = server.succeed(f"systemctl show --property=ActiveState --value {agent}").strip()
+          server.succeed(f"rm {gate}")
+          assert result == "success", f"the backup's result was {result}; its log was:\n{journal}"
+          assert state == "active", f"the agent is {state} after the backup, which found it restarting"
           wait_for_services()
 
       # A unit which a backup stopped, and which then won't start again, mustn't lose the backup,
