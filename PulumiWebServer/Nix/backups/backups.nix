@@ -140,28 +140,43 @@
       running=()
       unstarted=()
 
-      # These each read a unit's state and any queued job at once, as it could change between reads.
-      # A stopped unit with a job is due to start: systemd stops a unit and queues its start when it
-      # restarts something which that unit is part of.
-      due_to_start='ActiveState=(inactive|failed).*Job=[1-9]|Job=[1-9].*ActiveState=(inactive|failed)'
-
-      running_or_due() {
-        properties=$(systemctl show --property=ActiveState --property=Job "$1")
-        [[ "$properties" =~ ActiveState=(active|activating|reloading) || "$properties" =~ $due_to_start ]]
+      # Sets status to the unit's state and the type of its queued job, if any, such as
+      # inactive/start. They're read at once, as they could change between reads. (systemctl show
+      # gives only the job's ID.) When systemd restarts something which a unit is part of, the unit
+      # is deactivating/restart while it stops, then inactive/start until it may start.
+      read_status() {
+        status=$(busctl --json=short call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+          org.freedesktop.systemd1.Manager ListUnitsByNames as 1 "$1" \
+          | jq --raw-output --exit-status '.data[0][0] | "\(.[3])/\(.[8])"')
       }
 
-      # For a unit whose start has been tried, so that if it's activating, it's trying again.
+      # Whether a unit with that status is running, or will be if left alone. One which is stopping
+      # by itself, with no job, may be about to be restarted, so counts; one told to stop doesn't.
+      running_or_due() {
+        case "$status" in
+          active/* | activating/* | reloading/*) true ;;
+          deactivating/stop) false ;;
+          deactivating/* | */start | */restart) true ;;
+          *) false ;;
+        esac
+      }
+
+      # Whether a unit with that status, whose start has been tried, didn't start. If it's
+      # activating, it's trying again.
       failed_to_start() {
-        properties=$(systemctl show --property=ActiveState --property=Job "$1")
-        [[ "$properties" =~ ActiveState=(failed|activating) || "$properties" =~ $due_to_start ]]
+        case "$status" in
+          active/* | reloading/*) false ;;
+          failed/*) true ;;
+          *) running_or_due ;;
+        esac
       }
 
       # Stops every unit, after noting which were running or due to, so that only those are started
-      # again.
-      # The list is written before the units are fenced, so that a run which is killed leaves it.
+      # again. The list is written before the units are fenced, so that a run which is killed leaves it.
       stop_units() {
         for unit in "''${units[@]}"; do
-          if running_or_due "$unit"; then
+          read_status "$unit"
+          if running_or_due; then
             running+=("$unit")
           fi
         done
@@ -193,7 +208,8 @@
         rm -f ${inProgress}
         if [ ''${#running[@]} -gt 0 ] && ! systemctl start "''${running[@]}"; then
           for unit in "''${running[@]}"; do
-            if failed_to_start "$unit"; then
+            read_status "$unit"
+            if failed_to_start; then
               unstarted+=("$unit")
             fi
           done
