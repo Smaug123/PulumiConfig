@@ -11,6 +11,16 @@
   lib = pkgs.lib;
   harness = import ./vm-harness.nix {inherit pkgs;};
   inherit (harness) droplet testSecrets;
+  # An image for a pipeline step, since the VM can't pull one: a shell, as Woodpecker's steps need.
+  stepImage = pkgs.dockerTools.buildImage {
+    name = "woodpecker-test-step";
+    tag = "latest";
+    copyToRoot = pkgs.buildEnv {
+      name = "step-root";
+      paths = [pkgs.busybox];
+      pathsToLink = ["/bin"];
+    };
+  };
   serverIPv4 = droplet.public.ipv4.address;
   serverIPv6 = droplet.public.ipv6.address;
   # Every address the droplet description gives the public interface, as `ip` prints it.
@@ -110,6 +120,8 @@ in
       imports = modules ++ [harness.server];
 
       virtualisation.memorySize = 6144;
+      # The store image holds only the system's closure, and the pipeline subtest needs these.
+      virtualisation.additionalPaths = [stepImage pkgs.woodpecker-cli];
 
       services.puregym-container.authUrl = "http://${droplet.public.ipv4.gateway}:8080/connect/token";
       services.puregym-container.apiUrl = "http://${droplet.public.ipv4.gateway}:8080/api";
@@ -444,6 +456,205 @@ in
               f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -ge {started}",
               timeout=120,
           )
+
+      # Pipelines run whatever their images and commands do, so the Docker which the agent drives
+      # mustn't be root, nor share users with the host or any container; and it must still run them.
+      with subtest("Woodpecker's Docker isn't root, and runs a pipeline"):
+          agent = "woodpecker-agent-docker-agent"
+          environment = server.succeed(f"systemctl show --property=Environment --value {agent}").split()
+          docker_hosts = [e.split("=", 1)[1] for e in environment if e.startswith("WOODPECKER_BACKEND_DOCKER_HOST=")]
+          docker_host = docker_hosts[0] if docker_hosts else "unix:///var/run/docker.sock"
+          socket = docker_host.removeprefix("unix://")
+          daemons = server.succeed("ps -o uid= -o pid= -C dockerd || true").split("\n")
+          root_daemons = [line for line in daemons if line.split() and line.split()[0] == "0"]
+          assert not root_daemons, f"Docker runs as root: {root_daemons}"
+          socket_owner = server.succeed(f"stat --format=%u {socket}").strip()
+          assert socket_owner != "0", f"the agent's Docker socket {socket} is root's"
+          server.fail("test -S /run/docker.sock")
+
+          # The daemon's own range of host UIDs and GIDs is apart from the host's and the containers'.
+          [daemon_pid] = [line.split()[1] for line in daemons if line.split()]
+          for kind, kind_ranges in ranges.items():
+              mapping = [line.split() for line in server.succeed(f"cat /proc/{daemon_pid}/{kind}_map").splitlines()]
+              # Root in the daemon's namespace is the daemon's own user, which is a host user.
+              subordinate = [(int(outside), int(outside) + int(length)) for inside, outside, length in mapping if inside != "0"]
+              assert subordinate, f"Docker's {kind} map is {mapping}"
+              kind_ranges.extend((start, end, "Woodpecker's Docker") for start, end in subordinate)
+          for kind, intervals in ranges.items():
+              ordered = sorted(intervals)
+              for (_, end, first), (start, _, second) in itertools.pairwise(ordered):
+                  assert end <= start, f"{first} and {second} share host {kind}s from {start}"
+
+          # A pipeline step, through Woodpecker's Docker backend, on the agent's daemon, as its user.
+          user = server.succeed(f"systemctl show --property=User --value {agent}").strip() or "root"
+          workflow = (
+              "skip_clone: true\n"
+              + "steps:\n"
+              + "  - name: greet\n"
+              + "    image: woodpecker-test-step:latest\n"
+              + "    commands:\n"
+              + "      - echo pipeline-ran-in-rootless-docker\n"
+          )
+          repo = "/tmp/woodpecker-test-repo"
+          server.succeed(f"mkdir -p {repo} && printf %s {shlex.quote(workflow)} > {repo}/.woodpecker.yaml && chown -R {user} {repo}")
+          as_agent = f"runuser -u {user} -- env DOCKER_HOST={docker_host}"
+          server.succeed(f"{as_agent} ${pkgs.docker}/bin/docker load --input ${stepImage}")
+          # Without systemd's driver, rootless Docker has no cgroup driver, so it can't enforce a
+          # step's resource limits; the configuration refuses them for that reason.
+          driver = server.succeed(f"{as_agent} ${pkgs.docker}/bin/docker info --format '{{{{.CgroupDriver}}}}'").strip()
+          assert driver == "none", f"Woodpecker's Docker has cgroup driver {driver}"
+          output = server.succeed(
+              f"cd {repo} && {as_agent} HOME={repo} ${lib.getExe pkgs.woodpecker-cli} exec --backend-engine docker .woodpecker.yaml 2>&1"
+          )
+          assert "pipeline-ran-in-rootless-docker" in output, output
+
+      # If Docker fails to start, the agent must still start once Docker has been put right, rather
+      # than its start being dropped as Docker's dependant. Docker itself starts again and again
+      # until it succeeds, so the test waits for one failure, rather than for it to stay failed.
+      # Meanwhile the agent mustn't register with the server: it can't keep the ID the server gives
+      # it, so each registration it couldn't follow through would stay behind as an agent.
+      with subtest("Woodpecker's agent starts once its Docker recovers from a failed start"):
+          home = server.succeed(f"getent passwd {user} | cut -d: -f6").strip()
+          data_root = f"{home}/.local/share/docker"
+          server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
+          agents_before = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'"))
+          server.succeed(f"mv {data_root} {data_root}.aside && touch {data_root}")
+          cursor = server.succeed(
+              "journalctl --unit=woodpecker-docker --lines=0 --show-cursor --quiet | sed -n 's/^-- cursor: //p'"
+          ).strip()
+          server.execute("systemctl start woodpecker-agent-docker-agent")
+          server.wait_until_succeeds(
+              f"journalctl --unit=woodpecker-docker --after-cursor={shlex.quote(cursor)} | grep -q 'Failed with result'",
+              timeout=120,
+          )
+          server.succeed(f"rm {data_root} && mv {data_root}.aside {data_root}")
+          recovered = int(server.succeed("date +%s"))
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {recovered}",
+              timeout=180,
+          )
+          server.require_unit_state(agent, "active")
+          agents_after = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'"))
+          assert agents_after == agents_before + 1, (
+              f"the server has {agents_after - agents_before} more agents, where only the running one should be new"
+          )
+
+      # The daemon's range of host IDs is its own: if anything else claims part of it, the daemon
+      # refuses to start, rather than share host IDs with it.
+      with subtest("Woodpecker's Docker refuses a host ID range it would share"):
+          server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
+          uid = server.succeed(f"id -u {user}").strip()
+          [own] = [line for line in server.succeed("cat /etc/subuid").splitlines() if line.startswith(f"{user}:")]
+          _, start, count = own.split(":")
+          start, count = int(start), int(count)
+          intruding = f"intruder:x:{start + 5}:{start + 5}::/var/empty:/run/current-system/sw/bin/nologin"
+          # Each is a file, and what it becomes; the daemon must refuse to start with any of them.
+          cases = {
+              f"{file}: another's range overlapping the daemon's": (file, f"cat /tmp/saved && echo intruder:{start + count - 1}:10")
+              for file in ["/etc/subuid", "/etc/subgid"]
+          } | {
+              # The daemon's range is exactly one, so a second of its own, listed first, is refused too.
+              f"{file}: a second range for the daemon's user": (file, f"echo {user}:100000:10 && cat /tmp/saved")
+              for file in ["/etc/subuid", "/etc/subgid"]
+          } | {
+              # As is one given by the daemon's numeric UID, which newuidmap accepts as well as its name.
+              f"{file}: a second range for the daemon's numeric UID": (file, f"echo {uid}:100000:10 && cat /tmp/saved")
+              for file in ["/etc/subuid", "/etc/subgid"]
+          } | {
+              # The configuration can't rule these out on its own: NixOS keeps an existing account's ID
+              # even if the configuration asks for another.
+              "/etc/passwd: a host user with an ID in the range": ("/etc/passwd", f"cat /tmp/saved && echo {shlex.quote(intruding)}"),
+              "/etc/passwd: a host user whose primary group ID is in the range": (
+                  "/etc/passwd",
+                  f"cat /tmp/saved && echo {shlex.quote(f'intruder:x:4242:{start + 5}::/var/empty:/run/current-system/sw/bin/nologin')}",
+              ),
+              "/etc/group: a host group with an ID in the range": ("/etc/group", f"cat /tmp/saved && echo intruder:x:{start + 5}:"),
+          }
+          # Only the daemon's own check failing counts as its refusal. So systemd's limit on starts in
+          # quick succession is reset before each, as otherwise that limit would refuse the later ones.
+          unrefused = []
+          for name, (file, contents) in cases.items():
+              server.succeed(f"cp {file} /tmp/saved && ({contents}) > {file}")
+              server.succeed("systemctl reset-failed woodpecker-docker")
+              status, _ = server.execute("systemctl start woodpecker-docker")
+              result = server.succeed("systemctl show --property=Result --value woodpecker-docker").strip()
+              # Stopping it also cancels the restart which systemd would otherwise make after a
+              # refusal, which could start it once the file was put back.
+              server.succeed("systemctl stop woodpecker-agent-docker-agent woodpecker-docker")
+              server.succeed(f"cp /tmp/saved {file}")
+              if status == 0 or result != "exit-code":
+                  unrefused.append(f"{name} (start exited {status}, result {result})")
+          server.succeed("systemctl reset-failed woodpecker-docker")
+          server.succeed("systemctl start woodpecker-docker woodpecker-agent-docker-agent")
+          assert not unrefused, f"Woodpecker's Docker's check didn't refuse: {'; '.join(unrefused)}"
+
+      # The agent runs its pipelines on its Docker, so when that stops or restarts, so does the
+      # agent, rather than taking work it can't run meanwhile.
+      with subtest("restarting Woodpecker's Docker restarts its agent"):
+          before = server.succeed(f"systemctl show --property=InvocationID --value {agent}").strip()
+          restarted = int(server.succeed("date +%s"))
+          server.succeed("systemctl restart woodpecker-docker")
+          after = server.succeed(f"systemctl show --property=InvocationID --value {agent}").strip()
+          assert after != before, "the agent ran on while its Docker restarted"
+          server.wait_until_succeeds(
+              f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -gt {restarted}",
+              timeout=180,
+          )
+
+      # Settings can reach the agent from an environment file, which the configuration's checks
+      # can't see. Before it registers with the server, the agent must refuse step limits which its
+      # Docker can't enforce, by any of Woodpecker's names for them, a Docker other than its own,
+      # which it would use in preference to the one its start checks, and a backend other than
+      # Docker, which would run steps on the host; and it must fail, still before it registers, with
+      # Docker settings which its backend can't use. But it must take settings it can honour.
+      with subtest("Woodpecker's agent refuses settings from its environment which its Docker can't honour"):
+          env_file = "/run/woodpecker-agent-test.env"
+          drop_in = f"/run/systemd/system/{agent}.service.d/test-environment.conf"
+          server.succeed(f"mkdir -p $(dirname {drop_in}) && printf '[Service]\\nEnvironmentFile={env_file}\\n' > {drop_in}")
+          server.succeed("systemctl daemon-reload")
+          refused = {
+              "a step memory limit": "WOODPECKER_BACKEND_DOCKER_LIMIT_MEM=1073741824",
+              "a step memory limit by Woodpecker's older name": "WOODPECKER_LIMIT_MEM=1073741824",
+              "a step CPU quota by Woodpecker's older name": "WOODPECKER_LIMIT_CPU_QUOTA=50000",
+              "a step CPU set of 0, which is the first CPU": "WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET=0",
+              "another Docker for the backend": "WOODPECKER_BACKEND_DOCKER_HOST=unix:///run/woodpecker-elsewhere.sock",
+              "the local backend, which runs steps on the host": "WOODPECKER_BACKEND=local",
+              "a Docker API version which its Docker doesn't have": "WOODPECKER_BACKEND_DOCKER_API_VERSION=1.10",
+              "a certificate directory which doesn't exist": "WOODPECKER_BACKEND_DOCKER_CERT_PATH=/var/empty/none",
+          }
+          wrong = []
+          for name, line in refused.items():
+              server.succeed(f"systemctl stop {agent} && systemctl reset-failed {agent}")
+              server.succeed(f"echo {shlex.quote(line)} > {env_file}")
+              agents_before = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'"))
+              server.execute(f"systemctl start {agent}")
+              # Long enough for an agent which had started to register, and less than systemd waits
+              # before it tries a failed one again.
+              server.sleep(10)
+              result = server.succeed(f"systemctl show --property=Result --value {agent}").strip()
+              registered = int(server.succeed(f"{agents_query} 'SELECT COUNT(*) FROM agents'")) - agents_before
+              server.succeed(f"systemctl stop {agent}")
+              if result != "exit-code" or registered != 0:
+                  wrong.append(f"didn't refuse {name} (result {result}, {registered} registered)")
+          # The size of a step's /dev/shm is a mount's, which Docker sets without cgroups; a limit of
+          # 0, or an empty CPU set, is none. Woodpecker's own name for the API version, here empty for
+          # the latest, takes precedence over Docker's.
+          server.succeed(f"systemctl reset-failed {agent}")
+          server.succeed(
+              f"printf '%s\\n' WOODPECKER_BACKEND_DOCKER_LIMIT_SHM_SIZE=268435456 WOODPECKER_LIMIT_MEM=0 WOODPECKER_BACKEND_DOCKER_LIMIT_CPU_SET= WOODPECKER_BACKEND_DOCKER_API_VERSION= DOCKER_API_VERSION=1.10 > {env_file}"
+          )
+          started = int(server.succeed("date +%s"))
+          status, _ = server.execute(f"systemctl start {agent}")
+          if status == 0:
+              server.wait_until_succeeds(
+                  f"test \"$({agents_query} 'SELECT MAX(last_contact) FROM agents')\" -ge {started}",
+                  timeout=120,
+              )
+          else:
+              wrong.append("refused settings which its Docker can honour")
+          server.succeed(f"systemctl stop {agent} && rm {drop_in} {env_file} && systemctl daemon-reload")
+          server.succeed(f"systemctl reset-failed {agent} && systemctl start {agent}")
+          assert not wrong, f"the agent {'; '.join(wrong)}"
 
       # On a fresh install, Gitea makes Woodpecker's OAuth credentials once it has started, however
       # long that takes. Starting Woodpecker before then must neither wait for them nor fail, and
@@ -842,6 +1053,90 @@ in
           server.succeed("restore-backup")
           wait_for_services()
           assert scratch_databases() == [], f"the restore left databases behind: {scratch_databases()}"
+
+      # Starts a backup, which waits for the backups' lock before it looks at any unit. A backup is
+      # ordered after the units it stops, so started later it would wait for any which was starting,
+      # rather than find it so.
+      def start_held_backup():
+          server.succeed("systemd-run --collect --unit=hold-backups $(command -v flock) /run/backups.lock $(command -v sleep) infinity")
+          server.wait_until_fails("flock --nonblock /run/backups.lock true", timeout=30)
+          server.succeed("systemctl start --no-block backup-data.service")
+          server.wait_until_succeeds(
+              "systemctl show --property=ActiveState --value backup-data.service | grep -qx activating", timeout=30
+          )
+
+      # Lets the backup go on, and makes the file `gate` once it has noted which units to start
+      # again, which it does before it makes /run/backups-in-progress. Returns the backup's result
+      # and log.
+      def release_backup(gate):
+          stopping = f"systemctl stop hold-backups; until [ -e /run/backups-in-progress ]; do sleep 0.1; done; touch {gate}"
+          server.succeed(f"timeout 120 sh -c {shlex.quote(stopping)}")
+          server.wait_until_succeeds(
+              "systemctl show --property=ActiveState --value backup-data.service | grep -qxE 'inactive|failed'", timeout=600
+          )
+          result = server.succeed("systemctl show --property=Result --value backup-data.service").strip()
+          invocation = server.succeed("systemctl show --property=InvocationID --value backup-data.service").strip()
+          return result, server.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --output=cat")
+
+      # The backups stop Woodpecker's agent along with its server, and the agent won't start while
+      # its Docker is down. That mustn't cost the backup: it takes its snapshot, then fails, naming
+      # the agent, which starts by itself once Docker is back.
+      with subtest("a backup keeps its snapshot while Woodpecker's Docker can't start"):
+          agent = "woodpecker-agent-docker-agent.service"
+          gate = "/run/test-gate"
+          # Docker fails every time, but not before the gate is there. Whenever it's started again,
+          # the agent is stopped, with its start queued until Docker has started or failed. The
+          # backup finds the agent in that state, inactive though it's due to start.
+          drop_in = "/run/systemd/system/woodpecker-docker.service.d/test-fail-start.conf"
+          fail_after_gate = f"until [ -e {gate} ]; do sleep 0.1; done; sleep 1; false"
+          server.succeed(
+              f"mkdir -p $(dirname {drop_in}) && printf '%s\\n' '[Service]' TimeoutStartSec=infinity \"ExecStartPre=/run/current-system/sw/bin/sh -c '{fail_after_gate}'\" > {drop_in}"
+          )
+          server.succeed("systemctl daemon-reload")
+          server.require_unit_state(agent, "active")
+          complete = f"{restic} snapshots --json --tag ${s.backups.tag},complete"
+          snapshots_before = {s["id"] for s in json.loads(server.succeed(complete))}
+          start_held_backup()
+          server.succeed("systemctl restart --no-block woodpecker-docker")
+          server.wait_until_succeeds(
+              f"systemctl show --property=ActiveState --value {agent} | grep -qx inactive && systemctl list-jobs --no-legend {agent} | grep -qw start",
+              timeout=60,
+          )
+          result, journal = release_backup(gate)
+          new_snapshots = {s["id"] for s in json.loads(server.succeed(complete))} - snapshots_before
+          # Docker is put right, and systemd's own next try starts it and the agent. The gate stays
+          # until then, as a start which is under way may yet look for it.
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload")
+          assert new_snapshots, f"the backup took no complete snapshot; its log was:\n{journal}"
+          named = [line for line in journal.splitlines() if "didn't start again" in line and agent in line]
+          assert result != "success" and named, f"the backup's result was {result}, without naming {agent}:\n{journal}"
+          server.wait_until_succeeds(f"systemctl is-active --quiet {agent}", timeout=120)
+          server.succeed(f"rm {gate}")
+          wait_for_services()
+
+      # When Docker restarts, the agent is stopping before its start is queued. A backup which begins
+      # then must start it again too, as stopping it cancels the rest of its restart.
+      with subtest("a backup starts Woodpecker's agent again if it found it restarting"):
+          drop_in = f"/run/systemd/system/{agent}.d/test-slow-stop.conf"
+          # Run as root, outside the agent's sandbox. The running agent takes this up at once.
+          server.succeed(
+              f"mkdir -p $(dirname {drop_in}) && printf '%s\\n' '[Service]' TimeoutStopSec=infinity \"ExecStop=+/run/current-system/sw/bin/sh -c 'until [ -e {gate} ]; do sleep 0.1; done'\" > {drop_in}"
+          )
+          server.succeed("systemctl daemon-reload")
+          server.require_unit_state(agent, "active")
+          start_held_backup()
+          server.succeed("systemctl restart --no-block woodpecker-docker")
+          server.wait_until_succeeds(
+              f"systemctl show --property=ActiveState --value {agent} | grep -qx deactivating && systemctl list-jobs --no-legend {agent} | grep -qw restart",
+              timeout=60,
+          )
+          result, journal = release_backup(gate)
+          server.succeed(f"rm {drop_in} && systemctl daemon-reload")
+          state = server.succeed(f"systemctl show --property=ActiveState --value {agent}").strip()
+          server.succeed(f"rm {gate}")
+          assert result == "success", f"the backup's result was {result}; its log was:\n{journal}"
+          assert state == "active", f"the agent is {state} after the backup, which found it restarting"
+          wait_for_services()
 
       # A unit which a backup stopped, and which then won't start again, mustn't lose the backup,
       # keep the other units stopped, nor stop later backups: the backup takes its snapshot, starts

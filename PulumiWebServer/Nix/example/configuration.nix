@@ -80,5 +80,4 @@ in {
   system.stateVersion = "23.05";
   networking.hostName = userConfig.name;
   users.users.root.openssh.authorizedKeys.keys = sshKeys;
-  users.extraGroups.docker.members = [userConfig.remoteUsername];
 }

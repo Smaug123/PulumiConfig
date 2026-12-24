@@ -140,13 +140,45 @@
       running=()
       unstarted=()
 
-      # Stops every unit, after noting which were running, so that only those are started again.
-      # The list is written before the units are fenced, so that a run which is killed leaves it.
+      # Sets status to the unit's state and the type of its queued job, if any, such as
+      # inactive/start. They're read at once, as they could change between reads. (systemctl show
+      # gives only the job's ID.) When systemd restarts something which a unit is part of, the unit
+      # is deactivating/restart while it stops, then inactive/start until it may start.
+      read_status() {
+        status=$(busctl --json=short call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+          org.freedesktop.systemd1.Manager ListUnitsByNames as 1 "$1" \
+          | jq --raw-output --exit-status '.data[0][0] | "\(.[3])/\(.[8])"')
+      }
+
+      # Whether a unit with that status is running, or will be if left alone. One which is stopping
+      # by itself, with no job, may be about to be restarted, so counts; one told to stop doesn't.
+      running_or_due() {
+        case "$status" in
+          active/* | activating/* | reloading/*) true ;;
+          deactivating/stop) false ;;
+          deactivating/* | */start | */restart) true ;;
+          *) false ;;
+        esac
+      }
+
+      # Whether a unit with that status, whose start has been tried, didn't start. If it's
+      # activating, it's trying again.
+      failed_to_start() {
+        case "$status" in
+          active/* | reloading/*) false ;;
+          failed/*) true ;;
+          *) running_or_due ;;
+        esac
+      }
+
+      # Stops every unit, after noting which were running or due to, so that only those are started
+      # again. The list is written before the units are fenced, so that a run which is killed leaves it.
       stop_units() {
         for unit in "''${units[@]}"; do
-          case "$(systemctl show --property=ActiveState --value "$unit")" in
-            active | activating | reloading) running+=("$unit") ;;
-          esac
+          read_status "$unit"
+          if running_or_due; then
+            running+=("$unit")
+          fi
         done
         : > ${stoppedUnits}
         if [ ''${#running[@]} -gt 0 ]; then
@@ -169,15 +201,15 @@
       # lose the work which stopped it, nor stay on the list for the next run to start before
       # anything else, so it's noted, for report_unstarted to fail the script once that work is
       # done. They're started together, so that systemd orders them. A oneshot which started is
-      # inactive again, so what didn't start is what failed or is waiting to try again. If nothing
-      # is, systemd may never have taken the request, and only the list would start those units
-      # again, so the script fails there and leaves it.
+      # inactive again, so what didn't start is what failed or is still trying. If nothing is,
+      # systemd may never have taken the request, and only the list would start those units again,
+      # so the script fails there and leaves it.
       start_units() {
         rm -f ${inProgress}
         if [ ''${#running[@]} -gt 0 ] && ! systemctl start "''${running[@]}"; then
           for unit in "''${running[@]}"; do
-            if systemctl is-failed --quiet "$unit" \
-              || [ "$(systemctl show --property=SubState --value "$unit")" = auto-restart ]; then
+            read_status "$unit"
+            if failed_to_start; then
               unstarted+=("$unit")
             fi
           done

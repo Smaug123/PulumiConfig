@@ -11,6 +11,52 @@
   oauthIdFile = "/preserve/gitea/data/woodpecker-oauth-id";
   oauthSecretFile = "/preserve/gitea/data/woodpecker-oauth-secret";
   agentSecretFile = "${config.services.json-secrets.secretsDir}/woodpecker_agent_secret";
+  # The agent runs pipelines on a Docker of its own which runs as this user, rootless, so that what a
+  # pipeline does, even escaping its container, it does as this user rather than as root. The agent
+  # runs as the same user, so that it reaches the daemon's socket and no other Docker.
+  dockerUser = "woodpecker-agent";
+  dockerRuntimeDir = "/run/woodpecker-docker";
+  dockerHost = "unix://${dockerRuntimeDir}/docker.sock";
+  # The host IDs which the daemon maps its containers' users to. systemd-nspawn picks containers'
+  # ranges below 0x70000000, systemd assigns nothing from there, and NixOS's automatic allocation
+  # would reach it only after some 28,000 users; the daemon checks at start that nothing shares it.
+  subordinateStart = 1879048192;
+  subordinateCount = 65536;
+  # Woodpecker's settings for step limits which Docker enforces with cgroups, by each of its names
+  # for them (in Woodpecker 3.21's pipeline/backend/docker/flags.go). Rootless, the daemon has no
+  # cgroup driver (see its ExecStart), so would run steps without them. An empty limit is
+  # none, as is 0, except as a CPU set, where it's the first CPU; so those are allowed. The size of
+  # a step's /dev/shm isn't one: it's a mount's size.
+  cgroupLimits = lib.concatMap (limit: ["WOODPECKER_BACKEND_DOCKER_LIMIT_${limit}" "WOODPECKER_LIMIT_${limit}"]) ["MEM_SWAP" "MEM" "CPU_QUOTA" "CPU_SHARES" "CPU_SET"];
+  noLimit = name: value: value == "" || (value == "0" && !(lib.hasSuffix "_CPU_SET" name));
+  # Before the agent registers with the server, refuses what it would do other than on its own
+  # Docker, or without limits it was given, wherever its environment came from, including an
+  # environment file, which the configuration's assertions can't see; then checks that its Docker
+  # answers. Whether the agent can use that Docker with its other settings, the agent finds out for
+  # itself before it registers (see its patches).
+  agentPreflight = pkgs.writeShellScript "woodpecker-agent-preflight" ''
+    set -euo pipefail
+    if [ "''${WOODPECKER_BACKEND:-}" != docker ]; then
+      echo "WOODPECKER_BACKEND is ''${WOODPECKER_BACKEND:-unset}, not docker, so steps wouldn't run on the agent's Docker" >&2
+      exit 1
+    fi
+    for name in ${lib.concatStringsSep " " cgroupLimits}; do
+      value=''${!name:-}
+      # As noLimit does.
+      if [ -n "$value" ] && { [ "$value" != 0 ] || [[ "$name" = *_CPU_SET ]]; }; then
+        echo "$name is set, but Woodpecker's rootless Docker can't enforce it, so would run steps without it" >&2
+        exit 1
+      fi
+    done
+    # The agent uses this in preference to DOCKER_HOST.
+    if [ "''${WOODPECKER_BACKEND_DOCKER_HOST:-}" != ${lib.escapeShellArg dockerHost} ]; then
+      echo "WOODPECKER_BACKEND_DOCKER_HOST is ''${WOODPECKER_BACKEND_DOCKER_HOST:-unset}, not ${dockerHost}, the agent's Docker" >&2
+      exit 1
+    fi
+    # Without the agent's environment, as the docker command would read settings from it which
+    # Woodpecker overrides with its own.
+    ${pkgs.coreutils}/bin/env -i DOCKER_HOST=${lib.escapeShellArg dockerHost} HOME=/var/empty ${lib.getExe' pkgs.docker "docker"} version --format '{{.Server.Version}}' > /dev/null
+  '';
 in {
   options.services.woodpecker-config = {
     enable = lib.mkEnableOption "Woodpecker CI server";
@@ -133,11 +179,14 @@ in {
           enable = true;
           # Woodpecker 3.21's agent ignores SIGTERM while it waits between attempts to reach the
           # server, so with the attempts below, stopping it while the server was down would wait out
-          # systemd's stop timeout. The patch has it stop at once instead.
+          # systemd's stop timeout. The first patch has it stop at once instead.
+          # It also authenticates with the server, which records it as an agent, before it loads its
+          # backend, so if it then can't use Docker, it leaves that record behind: it can't keep the
+          # ID the server gave it to use next time, as /etc is read-only to it. The second patch has
+          # it load the backend first.
           package = pkgs.woodpecker-agent.overrideAttrs (old: {
-            patches = (old.patches or []) ++ [./agent-stops-while-waiting.patch];
+            patches = (old.patches or []) ++ [./agent-stops-while-waiting.patch ./agent-loads-backend-before-registering.patch];
           });
-          extraGroups = ["docker"];
           environment = {
             WOODPECKER_SERVER = "127.0.0.1:${toString cfg.grpc-port}";
             WOODPECKER_BACKEND = "docker";
@@ -148,12 +197,165 @@ in {
             WOODPECKER_CONNECT_RETRY_COUNT = "150";
             WOODPECKER_CONNECT_RETRY_DELAY = "2s";
             WOODPECKER_AGENT_SECRET_FILE = "%d/agent_secret";
+            WOODPECKER_BACKEND_DOCKER_HOST = dockerHost;
           };
         };
       };
     };
 
-    systemd.services.woodpecker-agent-docker-agent.serviceConfig.LoadCredential = ["agent_secret:${agentSecretFile}"];
+    systemd.services.woodpecker-agent-docker-agent = {
+      # Wanted rather than required: if Docker's start failed, a requirement would drop the
+      # agent's start for good, whereas the agent's start fails, and systemd tries it again, until
+      # Docker answers. Part of it, so that when Docker stops or restarts, so does the agent, rather
+      # than take work it can't run.
+      wants = ["woodpecker-docker.service"];
+      after = ["woodpecker-docker.service"];
+      partOf = ["woodpecker-docker.service"];
+      serviceConfig = {
+        # So that the agent's start fails, rather than the agent soon after it, unless its
+        # environment is one its Docker can honour, and Docker answers.
+        ExecStartPre = ["${agentPreflight}"];
+        LoadCredential = ["agent_secret:${agentSecretFile}"];
+        DynamicUser = lib.mkForce false;
+        User = dockerUser;
+        Group = dockerUser;
+      };
+    };
+
+    users.users.${dockerUser} = {
+      isSystemUser = true;
+      group = dockerUser;
+      # Where the daemon keeps its images and containers, under .local/share/docker.
+      home = "/var/lib/woodpecker-docker";
+      subUidRanges = [
+        {
+          startUid = subordinateStart;
+          count = subordinateCount;
+        }
+      ];
+      subGidRanges = [
+        {
+          startGid = subordinateStart;
+          count = subordinateCount;
+        }
+      ];
+    };
+    users.groups.${dockerUser} = {};
+
+    # Nothing else in the configuration may have part of the daemon's range: another user's
+    # subordinate IDs, a second range for the daemon's own user, or a host user or group ID.
+    assertions = let
+      end = subordinateStart + subordinateCount;
+      inRange = from: count: from < end && subordinateStart < from + count;
+      others = lib.filterAttrs (name: _: name != dockerUser) config.users.users;
+      subordinate = lib.concatLists (lib.mapAttrsToList (name: user:
+        map (r: "${name}'s subordinate UIDs from ${toString r.startUid}") (lib.filter (r: inRange r.startUid r.count) user.subUidRanges)
+        ++ map (r: "${name}'s subordinate GIDs from ${toString r.startGid}") (lib.filter (r: inRange r.startGid r.count) user.subGidRanges))
+      others);
+      hostIds =
+        lib.mapAttrsToList (name: user: "user ${name}'s UID ${toString user.uid}") (lib.filterAttrs (_: user: user.uid != null && inRange user.uid 1) config.users.users)
+        ++ lib.mapAttrsToList (name: group: "group ${name}'s GID ${toString group.gid}") (lib.filterAttrs (_: group: group.gid != null && inRange group.gid 1) config.users.groups);
+      own = config.users.users.${dockerUser};
+      environment = config.services.woodpecker-agents.agents.docker-agent.environment;
+      limits = lib.filter (name: !(noLimit name (toString environment.${name}))) (lib.intersectLists cgroupLimits (lib.attrNames environment));
+    in [
+      {
+        assertion = subordinate ++ hostIds == [];
+        message = "woodpecker-config: these share the host IDs ${toString subordinateStart} to ${toString (end - 1)}, which Woodpecker's Docker maps its containers to: ${lib.concatStringsSep "; " (subordinate ++ hostIds)}";
+      }
+      {
+        assertion =
+          own.subUidRanges
+          == [
+            {
+              startUid = subordinateStart;
+              count = subordinateCount;
+            }
+          ]
+          && own.subGidRanges
+          == [
+            {
+              startGid = subordinateStart;
+              count = subordinateCount;
+            }
+          ]
+          # NixOS would add automatic ranges besides these.
+          && !own.autoSubUidGidRange;
+        message = "woodpecker-config: ${dockerUser} must have exactly one range of subordinate UIDs and one of GIDs, from ${toString subordinateStart}, of ${toString subordinateCount}, and no automatic ones";
+      }
+      {
+        # See cgroupLimits; the agent's preflight checks its environment file for them too.
+        assertion = limits == [];
+        message = "woodpecker-config: Woodpecker's rootless Docker can't enforce a step's resource limits, so would run steps without them: ${lib.concatStringsSep ", " limits}";
+      }
+    ];
+
+    # nixpkgs' rootless Docker runs as a login session's user service; this runs the same daemon as
+    # a system service, for a system user.
+    systemd.services.woodpecker-docker = {
+      description = "Rootless Docker for Woodpecker's agent";
+      wantedBy = ["multi-user.target"];
+      # newuidmap and newgidmap, which rootlesskit uses to map the subordinate UIDs and GIDs.
+      path = ["/run/wrappers"];
+      environment =
+        config.networking.proxy.envVars
+        // {
+          XDG_RUNTIME_DIR = dockerRuntimeDir;
+          HOME = "/var/lib/woodpecker-docker";
+        };
+      # Refuses to start if anything else claims part of the range, since the daemon's containers
+      # would share those host IDs: another range in /etc/subuid or /etc/subgid, where the daemon's
+      # own may be given by its name or its UID, or a host user or group.
+      # The configuration is checked for the same when it's evaluated (see the assertions); this
+      # catches anything allocated outside it, and accounts whose IDs NixOS kept from before.
+      preStart = ''
+        # A failure to list the host's users or groups mustn't pass for their being none.
+        set -o pipefail
+        uid=$(${pkgs.coreutils}/bin/id -u ${dockerUser})
+        for file in /etc/subuid /etc/subgid; do
+          ${pkgs.gawk}/bin/awk -F: -v user=${dockerUser} -v uid="$uid" -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
+            { mine = ($1 == user || $1 == uid) }
+            mine { owned++; own = ($2 == start && $3 == count) }
+            !mine && $2 < start + count && start < $2 + $3 { print FILENAME ": " $0 " shares the range of " user; shared = 1 }
+            END { if (owned != 1 || !own) print FILENAME ": " user " needs exactly the range " start ":" count; exit (shared || owned != 1 || !own) }
+          ' "$file"
+        done
+        # A user's IDs are its UID and its primary GID, the third and fourth fields; a group's, its GID.
+        for database in passwd group; do
+          ${pkgs.getent}/bin/getent "$database" | ${pkgs.gawk}/bin/awk -F: -v database="$database" -v start=${toString subordinateStart} -v count=${toString subordinateCount} '
+            {
+              for (field = 3; field <= (database == "passwd" ? 4 : 3); field++) {
+                if ($field >= start && $field < start + count) { print database ": " $1 " has the ID " $field ", in the range of ${dockerUser}"; shared = 1 }
+              }
+            }
+            END { exit shared }
+          '
+        done
+      '';
+      serviceConfig = {
+        User = dockerUser;
+        Group = dockerUser;
+        Type = "notify";
+        NotifyAccess = "all";
+        # systemd's cgroup driver would put containers in a login session's user slice, which a
+        # system service hasn't. Asking for cgroupfs keeps Docker from choosing systemd's; rootless,
+        # it then has no cgroup driver at all, so its containers stay in this service's cgroup, and
+        # it can't enforce a container's resource limits (see the assertions).
+        ExecStart = "${pkgs.docker}/bin/dockerd-rootless --exec-opt native.cgroupdriver=cgroupfs";
+        ExecReload = "${pkgs.procps}/bin/kill -s HUP $MAINPID";
+        Restart = "always";
+        RestartSec = 2;
+        # The daemon manages its containers' cgroups beneath its own.
+        Delegate = true;
+        KillMode = "mixed";
+        LimitNOFILE = "infinity";
+        LimitNPROC = "infinity";
+        RuntimeDirectory = "woodpecker-docker";
+        RuntimeDirectoryMode = "0700";
+        StateDirectory = "woodpecker-docker";
+        StateDirectoryMode = "0700";
+      };
+    };
 
     services.nginx.virtualHosts."${cfg.subdomain}.${cfg.domain}" = {
       forceSSL = true;

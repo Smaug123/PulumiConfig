@@ -50,10 +50,6 @@
   zramSwap.enable = true;
   services.openssh.enable = true;
 
-  virtualisation.docker = {
-    enable = true;
-  };
-
   security.pam.loginLimits = [
     {
       domain = "*";
