@@ -37,6 +37,8 @@ in
     };
 
     testScript = ''
+      import shlex
+
       # Named here rather than taken from the configuration, so that a module which stops declaring
       # one fails the test.
       external_units = [
@@ -55,6 +57,8 @@ in
       syncthing = "${nodes.replacement.containers.syncthing.localAddress}"
       ports = [22, 80, 443, 22000]
       addresses = ["${serverIPv4}", "${serverIPv6}"]
+      # Read from the container's files, so that it works whether or not the container is running.
+      gitea_journal = "journalctl --directory=/var/lib/nixos-containers/gitea/var/log/journal --unit=gitea.service --no-pager"
 
       # The addresses and ports which the client can connect to. A port which the firewall drops
       # takes the whole timeout.
@@ -117,7 +121,13 @@ in
           assert found == only_ssh, f"the client reaches {sorted(found)}"
 
       with subtest("a replacement which goes live opens its ports and backs up"):
-          replacement.succeed("/run/current-system/specialisation/live/bin/switch-to-configuration test")
+          status, output = replacement.execute("/run/current-system/specialisation/live/bin/switch-to-configuration test")
+          # The switch restarts Gitea's container, soon after it first started. Gitea has been known
+          # not to stop then, and only its own log, which the container's console lacks, says why.
+          _, gitea_log = replacement.execute(gitea_journal)
+          if status != 0 or "timed out" in gitea_log:
+              print(f"Gitea's log:\n{gitea_log}")
+          assert status == 0, f"the switch exited {status}:\n{output}"
           replacement.wait_for_unit("backup-data.timer")
           replacement.succeed("command -v final-backup")
           state = load_state(replacement, "backup-data.service")
@@ -130,5 +140,31 @@ in
           client.wait_until_succeeds("nc -z -w 3 ${serverIPv4} 22000", timeout=120)
           found = reachable()
           assert found == expected, f"the client reaches {sorted(found)}, not {sorted(expected)}"
+
+      # A service in a container may take its whole stop timeout. The host must wait for that, and
+      # for the container to shut down after it: a container which the host kills leaves a mount
+      # behind, which its next start fails on. Here Gitea is never told to stop, so it runs until
+      # systemd in the container gives up on it. It must then say what it was doing.
+      with subtest("a container whose service won't stop still shuts down, and starts again"):
+          gitea = "container@gitea.service"
+          replacement.wait_for_unit(gitea)
+          replacement.wait_until_succeeds("nixos-container run gitea -- sh -c 'systemctl is-active gitea'", timeout=300)
+          drop_in = "/run/systemd/system/gitea.service.d"
+          never_stop = f"mkdir -p {drop_in} && printf '[Service]\\nExecStop=/run/current-system/sw/bin/sleep infinity\\n' > {drop_in}/test-never-stop.conf && systemctl daemon-reload"
+          replacement.succeed(f"nixos-container run gitea -- sh -c {shlex.quote(never_stop)}")
+          replacement.succeed(f"systemctl stop {gitea}")
+          result = replacement.succeed(f"systemctl show --property=Result --value {gitea}").strip()
+          gitea_log = replacement.succeed(gitea_journal)
+          started, _ = replacement.execute(f"systemctl start {gitea}")
+          wrong = []
+          if "timed out" not in gitea_log:
+              wrong.append("Gitea didn't take its whole stop timeout, so this tests nothing")
+          if result != "success":
+              wrong.append(f"the container stopped with result {result}")
+          if started != 0:
+              wrong.append("the container didn't start again first time")
+          if "goroutine " not in gitea_log:
+              wrong.append("Gitea's log doesn't say what it was doing when it was killed")
+          assert not wrong, "; ".join(wrong)
     '';
   })
