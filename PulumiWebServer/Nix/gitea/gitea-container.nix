@@ -187,6 +187,12 @@ in {
           install -m 644 /var/lib/gitea-robots/robots.txt ${dataDir}/custom/public/robots.txt
         '';
 
+        # Gitea has been known not to stop when it's told to soon after it started. If it's still
+        # running at the end of its stop timeout, abort it rather than kill it, so that it logs what
+        # each of its goroutines was doing.
+        systemd.services.gitea.serviceConfig.TimeoutStopFailureMode = "abort";
+        systemd.services.gitea.environment.GOTRACEBACK = "all";
+
         # The Gitea module does not allow adding users declaratively
         systemd.services.gitea-add-user = {
           description = "gitea-add-user";
