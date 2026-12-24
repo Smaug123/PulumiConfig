@@ -8,6 +8,7 @@
     ./container-host-address.nix
     ./container-isolation.nix
     ./container-journal.nix
+    ./container-shutdown.nix
     ./deployment/deployment.nix
     ./digitalocean/networking.nix
     ./radicale/radicale-container.nix
